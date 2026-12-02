@@ -34,6 +34,18 @@ npm install
 cargo tauri dev
 ```
 
+### Tests
+
+```powershell
+cd src-tauri
+cargo test --lib
+```
+
+Two tests use real books and skip unless pointed at them:
+
+- `SC_TEST_EPUB` — path to any `.epub` (e.g. one from `src-tauri/embedded_books/`).
+- `SC_TEST_BIBLE_DIR` — folder holding the nine Bible EPUBs named as in `normalizes_real_bible_epubs` (`King James Version.epub`, …).
+
 ## Production build (.exe installer)
 
 ```powershell

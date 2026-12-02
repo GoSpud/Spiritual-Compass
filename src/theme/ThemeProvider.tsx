@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { invokeSerial } from "../ipc";
 
 export type ThemeName = "light" | "dark" | "reading";
 export type TextColorName = "auto" | "white" | "black" | "yellow" | "green" | "blue" | "gray";
@@ -75,12 +76,12 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
 
   const setTheme = (t: ThemeName) => {
     setThemeState(t);
-    invoke("set_setting", { key: "theme", value: t }).catch(() => {});
+    invokeSerial("set_setting", { key: "theme", value: t }).catch(() => {});
   };
 
   const setTextColor = (c: TextColorName) => {
     setTextColorState(c);
-    invoke("set_setting", { key: "textColor", value: c }).catch(() => {});
+    invokeSerial("set_setting", { key: "textColor", value: c }).catch(() => {});
   };
 
   return (

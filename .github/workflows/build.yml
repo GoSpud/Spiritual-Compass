@@ -38,9 +38,32 @@ jobs:
         run: npm ci
         working-directory: .
 
+      - name: Set app version from tag
+        # A v* tag build stamps that version into the app and installers, so
+        # Windows upgrades work and file names match the release. Other builds
+        # keep the version in tauri.conf.json.
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            v="${GITHUB_REF_NAME#v}"
+            # MSI installers only accept plain numeric versions (e.g. 1.2.3).
+            if [[ ! "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Tag $GITHUB_REF_NAME must look like v1.2.3"; exit 1
+            fi
+            echo "{\"version\": \"$v\"}" > src-tauri/ci-version.json
+          else
+            echo "{}" > src-tauri/ci-version.json
+          fi
+
       - name: Build Windows app
         working-directory: src-tauri
-        run: npx tauri build --target x86_64-pc-windows-msvc
+        run: npx tauri build --target x86_64-pc-windows-msvc --config ci-version.json
+
+      - name: Run tests
+        # Release profile and the same target reuse the build above, so this is
+        # mostly the test run itself. A failure stops the uploads and the release.
+        working-directory: src-tauri
+        run: cargo test --release --lib --target x86_64-pc-windows-msvc
 
       - name: Upload Windows portable EXE
         uses: actions/upload-artifact@v4
@@ -100,9 +123,26 @@ jobs:
         run: npm ci
         working-directory: .
 
+      - name: Set app version from tag
+        # A v* tag build stamps that version into the app and installers, so
+        # Windows upgrades work and file names match the release. Other builds
+        # keep the version in tauri.conf.json.
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            v="${GITHUB_REF_NAME#v}"
+            # MSI installers only accept plain numeric versions (e.g. 1.2.3).
+            if [[ ! "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Tag $GITHUB_REF_NAME must look like v1.2.3"; exit 1
+            fi
+            echo "{\"version\": \"$v\"}" > src-tauri/ci-version.json
+          else
+            echo "{}" > src-tauri/ci-version.json
+          fi
+
       - name: Build Linux packages
         working-directory: src-tauri
-        run: npx tauri build --bundles deb,appimage
+        run: npx tauri build --bundles deb,appimage --config ci-version.json
 
       - name: Upload DEB package
         uses: actions/upload-artifact@v4

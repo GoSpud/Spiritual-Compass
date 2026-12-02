@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { invokeSerial } from "../../ipc";
 import { open } from "@tauri-apps/plugin-dialog";
-import type { BookWithProgress, Category, SearchHit, DailyVerse } from "../../types";
+import type { BookWithProgress, Category, SearchHit, DailyVerse, ImportReport } from "../../types";
 import { CATEGORIES, categoryLabel } from "../../types";
 import { BookCard } from "./BookCard";
 import { ImportDialog } from "./ImportDialog";
@@ -31,6 +32,8 @@ export function LibraryView({ books, onBookChanged, onOpenBook, onOpenAt }: {
   const [filter, setFilter] = useState<Filter>(() => "EGW Library");
   const [search, setSearch] = useState("");
   const [importing, setImporting] = useState(false);
+  // Files the last import could not add, shown until dismissed.
+  const [importFailures, setImportFailures] = useState<ImportReport["failed"]>([]);
 
   // Import flow: after picking files we ask which category they go into first.
   const [pendingPaths, setPendingPaths] = useState<string[] | null>(null);
@@ -64,7 +67,7 @@ export function LibraryView({ books, onBookChanged, onOpenBook, onOpenAt }: {
 
   useEffect(() => {
     if (hasLoaded.current) {
-      invoke("set_setting", { key: "lastFilter", value: filter }).catch(() => {});
+      invokeSerial("set_setting", { key: "lastFilter", value: filter }).catch(() => {});
     } else {
       hasLoaded.current = true;
     }
@@ -149,12 +152,14 @@ export function LibraryView({ books, onBookChanged, onOpenBook, onOpenAt }: {
     if (!pendingPaths) return;
     try {
       setImporting(true);
-      await invoke("import_epubs", { paths: pendingPaths, category: pickCategory });
+      const report: ImportReport = await invoke("import_epubs", { paths: pendingPaths, category: pickCategory });
+      setImportFailures(report.failed);
       await onBookChanged();
       // Jump to the chosen category so the user sees their books land there.
       setFilter(pickCategory);
     } catch (e) {
       console.error("import failed", e);
+      setImportFailures(pendingPaths.map((path) => ({ path, error: String(e) })));
     } finally {
       setImporting(false);
       setPendingPaths(null);
@@ -220,6 +225,25 @@ export function LibraryView({ books, onBookChanged, onOpenBook, onOpenAt }: {
             {importing ? "Importing…" : "Import EPUB"}
           </button>
         </header>
+
+        {importFailures.length > 0 && (
+          <div role="alert" className="mx-6 mb-3 rounded-lg px-4 py-3 text-sm flex items-start justify-between gap-4"
+               style={{ background: "var(--accent-soft)", border: "1px solid var(--border)" }}>
+            <div className="min-w-0">
+              <p className="font-medium">
+                Could not import {importFailures.length} {importFailures.length === 1 ? "file" : "files"}:
+              </p>
+              <ul className="mt-1 space-y-0.5" style={{ color: "var(--text-muted)" }}>
+                {importFailures.map((f) => (
+                  <li key={f.path} className="truncate" title={f.path}>
+                    {f.path.split(/[\\/]/).pop()} — {f.error}
+                  </li>
+                ))}
+              </ul>
+            </div>
+            <button onClick={() => setImportFailures([])} className="shrink-0 hover:opacity-80" aria-label="Dismiss">✕</button>
+          </div>
+        )}
 
         <div className="px-6 pb-2">
           {!isSearching && daily && (() => {

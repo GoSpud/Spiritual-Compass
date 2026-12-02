@@ -4,7 +4,7 @@ mod epub_parser;
 mod embedded_library;
 mod commands;
 
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 use crate::commands::AppState;
 use crate::db::Db;
@@ -13,24 +13,40 @@ use crate::db::Db;
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let data_dir = app.path().app_local_data_dir()?;
             std::fs::create_dir_all(&data_dir)?;
             let db_path = data_dir.join("spiritual_compass.db");
             let db = Db::new(db_path.to_str().unwrap())?;
+            app.manage(AppState::new(db, data_dir));
+
             // First launch: seed the full embedded library so a fresh copy of the exe
-            // already contains every book (no import step for the end user).
-            if let Err(e) = commands::seed_library_if_empty(&db, &data_dir) {
-                eprintln!("could not seed embedded library: {}", e);
-            }
-            app.manage(AppState {
-                db,
-                data_dir,
-                bibles: std::sync::Mutex::new(std::collections::HashMap::new()),
+            // already contains every book (no import step for the end user). This
+            // takes several seconds, so it runs in the background: the window opens
+            // at once, shows a "setting up" message while `library_seeding` is true,
+            // and reloads on the `library-ready` event. After the first launch this
+            // is an instant flag check.
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                let state = handle.state::<AppState>();
+                // Even if seeding panics, clear the flag and send the event so the
+                // window never stays on the "setting up" screen.
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    commands::seed_library_if_empty(&state.db, &state.data_dir)
+                }));
+                match result {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => eprintln!("could not seed embedded library: {}", e),
+                    Err(_) => eprintln!("seeding the embedded library panicked"),
+                }
+                state.seeding.store(false, std::sync::atomic::Ordering::SeqCst);
+                let _ = handle.emit("library-ready", ());
             });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            commands::library_seeding,
             commands::list_books,
             commands::search_books,
             commands::get_book,

@@ -1,7 +1,10 @@
 //! Tauri commands: books, import, reader, progress, bookmarks, settings.
 
 use std::cmp::Ordering;
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use rusqlite::{OptionalExtension, TransactionBehavior};
 use serde::Serialize;
 
 use tauri::State;
@@ -16,8 +19,38 @@ pub struct AppState {
     /// App data directory (books/, covers/ live under it).
     pub data_dir: PathBuf,
     /// Normalized Bible models, cached per book id so page turns never re-parse.
-    pub bibles: std::sync::Mutex<std::collections::HashMap<i64, Vec<bible::Book>>>,
+    pub bibles: Mutex<HashMap<i64, Arc<Vec<bible::Book>>>>,
+    /// Spine chapter lists, cached per book id so page turns never re-parse the EPUB.
+    pub chapters: Mutex<HashMap<i64, Arc<Vec<epub_parser::Chapter>>>>,
+    /// True until the background first-launch seeding check has finished.
+    pub seeding: std::sync::atomic::AtomicBool,
 }
+
+impl AppState {
+    pub fn new(db: Db, data_dir: PathBuf) -> Self {
+        Self {
+            db,
+            data_dir,
+            bibles: Mutex::default(),
+            chapters: Mutex::default(),
+            seeding: std::sync::atomic::AtomicBool::new(true),
+        }
+    }
+
+    /// Drop cached parse results for a book whose file or category changed.
+    fn forget_book(&self, book_id: i64) {
+        relock(&self.bibles).remove(&book_id);
+        relock(&self.chapters).remove(&book_id);
+    }
+}
+
+/// Lock a cache mutex, recovering it if a previous holder panicked
+/// (the caches hold plain data, so a poisoned one is still usable).
+fn relock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+const CATEGORIES: [&str; 4] = ["EGW Library", "Devotionals", "Biographies", "Bibles"];
 
 // ---------------------------------------------------------------------------
 // Wire types
@@ -115,6 +148,18 @@ pub struct ImportResult {
     pub category: String,
 }
 
+#[derive(Serialize)]
+pub struct ImportFailure {
+    pub path: String,
+    pub error: String,
+}
+
+#[derive(Serialize)]
+pub struct ImportReport {
+    pub imported: Vec<ImportResult>,
+    pub failed: Vec<ImportFailure>,
+}
+
 /// One deterministic verse to feature on the library's daily card.
 #[derive(Serialize)]
 pub struct DailyVerse {
@@ -168,6 +213,14 @@ fn natural_cmp(a: &str, b: &str) -> Ordering {
 // Books
 // ---------------------------------------------------------------------------
 
+/// Whether first-launch seeding is still running. Deliberately synchronous: it
+/// runs on the main thread, so it answers at once even while other (async)
+/// commands are parked on worker threads waiting for the DB lock seeding holds.
+#[tauri::command]
+pub fn library_seeding(state: State<'_, AppState>) -> Result<bool, String> {
+    Ok(state.seeding.load(std::sync::atomic::Ordering::SeqCst))
+}
+
 fn fetch_books(conn: &rusqlite::Connection) -> Result<Vec<BookWithProgress>, String> {
     let mut stmt = conn.prepare(
         "SELECT b.id, b.title, b.author, b.category, b.file_path, b.cover_path, b.added_at,
@@ -195,7 +248,7 @@ fn fetch_books(conn: &rusqlite::Connection) -> Result<Vec<BookWithProgress>, Str
 }
 
 #[tauri::command]
-pub fn list_books(state: State<'_, AppState>, category: Option<String>, search: Option<String>) -> Result<Vec<BookWithProgress>, String> {
+pub async fn list_books(state: State<'_, AppState>, category: Option<String>, search: Option<String>) -> Result<Vec<BookWithProgress>, String> {
     let conn = state.db.lock();
     let mut all = fetch_books(&conn)?;
     if let Some(cat) = category {
@@ -213,13 +266,13 @@ pub fn list_books(state: State<'_, AppState>, category: Option<String>, search: 
 }
 
 #[tauri::command]
-pub fn get_book(state: State<'_, AppState>, id: i64) -> Result<Option<BookWithProgress>, String> {
+pub async fn get_book(state: State<'_, AppState>, id: i64) -> Result<Option<BookWithProgress>, String> {
     let conn = state.db.lock();
     Ok(fetch_books(&conn)?.into_iter().find(|b| b.book.id == id))
 }
 
 #[tauri::command]
-pub fn delete_book(state: State<'_, AppState>, id: i64) -> Result<(), String> {
+pub async fn delete_book(state: State<'_, AppState>, id: i64) -> Result<(), String> {
     // Remove the stored .epub and cover files, then the row (cascades progress/bookmarks).
     let conn = state.db.lock();
     if let Ok((file_path, cover_path)) = conn.query_row(
@@ -231,9 +284,14 @@ pub fn delete_book(state: State<'_, AppState>, id: i64) -> Result<(), String> {
             Ok((fp, cp))
         },
     ) {
-        // Only delete files that live inside the app data dir.
+        // Only delete files that really live inside the app data dir. Compare
+        // canonical paths so ".." segments or links cannot escape it.
+        let data_dir = std::fs::canonicalize(&state.data_dir).ok();
         let in_data_dir = |p: &str| -> bool {
-            PathBuf::from(p).strip_prefix(&state.data_dir).is_ok()
+            match (&data_dir, std::fs::canonicalize(p)) {
+                (Some(dir), Ok(file)) => file.starts_with(dir),
+                _ => false,
+            }
         };
         if in_data_dir(&file_path) {
             let _ = std::fs::remove_file(&file_path);
@@ -245,17 +303,24 @@ pub fn delete_book(state: State<'_, AppState>, id: i64) -> Result<(), String> {
         }
     }
     conn.execute("DELETE FROM books WHERE id = ?", [id]).map_err(db_err)?;
+    drop(conn);
+    state.forget_book(id);
     Ok(())
 }
 
 #[tauri::command]
-pub fn update_book_category(state: State<'_, AppState>, id: i64, category: String) -> Result<(), String> {
-    let valid = ["EGW Library", "Devotionals", "Biographies", "Bibles"];
-    if !valid.iter().any(|v| *v == category) {
+pub async fn update_book_category(state: State<'_, AppState>, id: i64, category: String) -> Result<(), String> {
+    if !CATEGORIES.contains(&category.as_str()) {
         return Err(format!("unknown category '{}'", category));
     }
     let conn = state.db.lock();
     conn.execute("UPDATE books SET category = ? WHERE id = ?", (category, id)).map_err(db_err)?;
+    // Bibles and other books number their chapters differently, so the search
+    // index built under the old category would open the wrong chapter. Drop it;
+    // search re-indexes the book lazily under its new category.
+    conn.execute("DELETE FROM book_chapters WHERE book_id = ?", [id]).map_err(db_err)?;
+    drop(conn);
+    state.forget_book(id);
     Ok(())
 }
 
@@ -267,7 +332,11 @@ pub fn update_book_category(state: State<'_, AppState>, id: i64, category: Strin
 /// `import_epubs` command and first-launch seeding so both stay byte-for-byte identical.
 /// When `index` is true the book's chapter text is also stored for full-text search;
 /// seeding passes false to keep first launch fast (search indexes lazily on first use).
-pub fn import_book(db: &Db, data_dir: &std::path::Path, src_path: &str, category: &str, index: bool) -> Result<ImportResult, String> {
+///
+/// All-or-nothing: the database work runs inside a savepoint, so a failed copy
+/// or cover write leaves no half-imported row, and any files already written
+/// are removed. Works both on its own and inside a caller's transaction.
+pub fn import_book(conn: &rusqlite::Connection, data_dir: &Path, src_path: &str, category: &str, index: bool) -> Result<ImportResult, String> {
     let cat = category;
     // Parse metadata + cover from the source file (before copying it in).
     let parsed = epub_parser::parse_epub(src_path)?;
@@ -286,94 +355,160 @@ pub fn import_book(db: &Db, data_dir: &std::path::Path, src_path: &str, category
     };
     let author = parsed.author;
 
-    // Insert the book row first so we get a unique id to name files by.
-    // file_path is filled in right after the copy below.
-    let conn = db.lock();
-    let mut stmt = conn.prepare("INSERT INTO books (title, author, category, file_path) VALUES (?, ?, ?, ?)").map_err(db_err)?;
-    stmt.execute((title.clone(), author.clone(), cat.to_string(), String::new())).map_err(db_err)?;
-    let id = conn.last_insert_rowid();
+    conn.execute_batch("SAVEPOINT import_book").map_err(db_err)?;
+    let mut written: Vec<PathBuf> = Vec::new();
+    let result = (|| -> Result<i64, String> {
+        // Insert the book row first so we get a unique id to name files by.
+        // file_path is filled in right after the copy below.
+        conn.execute(
+            "INSERT INTO books (title, author, category, file_path) VALUES (?, ?, ?, ?)",
+            (title.as_str(), author.as_str(), cat, ""),
+        ).map_err(db_err)?;
+        let id = conn.last_insert_rowid();
 
-    // Copy into the app data dir so the library is self-contained. Name the file
-    // after the book's own row id (like covers) so re-importing can never
-    // overwrite an existing book's file — each import gets a fresh, unique id.
-    let books_dir = data_dir.join("books");
-    std::fs::create_dir_all(&books_dir).map_err(|e| e.to_string())?;
-    let dest = books_dir.join(format!("book_{}.epub", id));
-    std::fs::copy(src_path, &dest).map_err(|e| format!("could not copy {}: {}", src_path, e))?;
-    conn.execute("UPDATE books SET file_path = ? WHERE id = ?", (dest.to_string_lossy().to_string(), id)).map_err(db_err)?;
+        // Copy into the app data dir so the library is self-contained. Name the file
+        // after the book's own row id (like covers) so re-importing can never
+        // overwrite an existing book's file — each import gets a fresh, unique id.
+        let books_dir = data_dir.join("books");
+        std::fs::create_dir_all(&books_dir).map_err(|e| e.to_string())?;
+        let dest = books_dir.join(format!("book_{}.epub", id));
+        written.push(dest.clone()); // before the copy, so a partial file is cleaned up too
+        std::fs::copy(src_path, &dest).map_err(|e| format!("could not copy {}: {}", src_path, e))?;
+        conn.execute("UPDATE books SET file_path = ? WHERE id = ?", (dest.to_string_lossy().to_string(), id)).map_err(db_err)?;
 
-    // Save the cover named after the book id.
-    if let Some(bytes) = &parsed.cover_bytes {
-        let covers_dir = data_dir.join("covers");
-        std::fs::create_dir_all(&covers_dir).map_err(|e| e.to_string())?;
-        let ext = parsed.cover_ext.clone().unwrap_or_else(|| "jpg".into());
-        let cover_file = covers_dir.join(format!("{}.{}", id, ext));
-        std::fs::write(&cover_file, bytes).map_err(|e| e.to_string())?;
-        conn.execute("UPDATE books SET cover_path = ? WHERE id = ?", (cover_file.to_string_lossy().to_string(), id)).map_err(db_err)?;
+        // Save the cover named after the book id.
+        if let Some(bytes) = &parsed.cover_bytes {
+            let covers_dir = data_dir.join("covers");
+            std::fs::create_dir_all(&covers_dir).map_err(|e| e.to_string())?;
+            let ext = parsed.cover_ext.clone().unwrap_or_else(|| "jpg".into());
+            let cover_file = covers_dir.join(format!("{}.{}", id, ext));
+            written.push(cover_file.clone());
+            std::fs::write(&cover_file, bytes).map_err(|e| e.to_string())?;
+            conn.execute("UPDATE books SET cover_path = ? WHERE id = ?", (cover_file.to_string_lossy().to_string(), id)).map_err(db_err)?;
+        }
+
+        // Index each chapter's plain text so the library can full-text search inside books.
+        if index {
+            index_book_for_search(conn, &dest, cat, id);
+        }
+        Ok(id)
+    })();
+
+    // When this savepoint is the outermost one, RELEASE is the commit and can fail
+    // (e.g. SQLITE_BUSY); treat that like any other failure and roll back.
+    let result = result.and_then(|id| conn.execute_batch("RELEASE import_book").map(|_| id).map_err(db_err));
+    match result {
+        Ok(id) => Ok(ImportResult { id, title, author, category: cat.to_string() }),
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK TO import_book; RELEASE import_book");
+            for f in &written { let _ = std::fs::remove_file(f); }
+            Err(e)
+        }
     }
-
-    // Index each chapter's plain text so the library can full-text search inside books.
-    // (Passes the already-locked connection — must NOT re-lock or we deadlock.)
-    if index {
-        index_book_for_search(&*conn, &dest, cat, id);
-    }
-
-    Ok(ImportResult {
-        id,
-        title: title.clone(),
-        author: author.clone(),
-        category: cat.to_string(),
-    })
 }
 
 #[tauri::command]
-pub fn import_epubs(state: State<'_, AppState>, paths: Vec<String>, category: Option<String>) -> Result<Vec<ImportResult>, String> {
+pub async fn import_epubs(state: State<'_, AppState>, paths: Vec<String>, category: Option<String>) -> Result<ImportReport, String> {
     let cat = category.unwrap_or_else(|| "EGW Library".to_string());
-    if !["EGW Library", "Devotionals", "Biographies", "Bibles"].iter().any(|v| *v == cat) {
+    if !CATEGORIES.contains(&cat.as_str()) {
         return Err(format!("unknown category '{}'", cat));
     }
-    let mut out = Vec::new();
+    let mut report = ImportReport { imported: Vec::new(), failed: Vec::new() };
     for path in &paths {
-        if !path.to_lowercase().ends_with(".epub") && !path.to_lowercase().ends_with(".epub.zip") {
+        let lower = path.to_lowercase();
+        if !lower.ends_with(".epub") && !lower.ends_with(".epub.zip") {
+            report.failed.push(ImportFailure { path: path.clone(), error: "not an .epub file".into() });
             continue;
         }
-        match import_book(&state.db, &state.data_dir, path, &cat, true) {
-            Ok(r) => out.push(r),
-            Err(e) => eprintln!("import failed for {}: {}", path, e),
+        // Lock per book so other commands (e.g. the library list) can run between books.
+        let conn = state.db.lock();
+        match import_book(&conn, &state.data_dir, path, &cat, true) {
+            Ok(r) => report.imported.push(r),
+            Err(e) => {
+                eprintln!("import failed for {}: {}", path, e);
+                report.failed.push(ImportFailure { path: path.clone(), error: e });
+            }
         }
     }
-    Ok(out)
+    Ok(report)
 }
 
-/// On first launch (empty library) seed the app with the full embedded library so a
-/// fresh copy of the exe already contains every book. Reuses `import_book` with
-/// indexing off to keep startup fast; returns the number of books seeded.
-pub fn seed_library_if_empty(db: &Db, data_dir: &std::path::Path) -> Result<usize, String> {
-    let conn = db.lock();
-    let count: i64 = conn.query_row("SELECT COUNT(*) FROM books", [], |r| r.get(0)).map_err(db_err)?;
-    drop(conn);
+const SEEDED_KEY: &str = "library_seeded";
+
+/// On first launch seed the app with the full embedded library so a fresh copy of
+/// the exe already contains every book. Reuses `import_book` with indexing off to
+/// keep startup fast; returns the number of books seeded.
+///
+/// The whole seed is one IMMEDIATE transaction that also records a "seeded" flag:
+/// if the app is closed part-way, nothing is committed and the next launch starts
+/// over, and a second instance launched at the same time waits for the first to
+/// finish and then sees the flag instead of seeding a duplicate library.
+pub fn seed_library_if_empty(db: &Db, data_dir: &Path) -> Result<usize, String> {
+    let mut conn = db.lock();
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_err)?;
+    let mark_seeded = |tx: &rusqlite::Transaction| {
+        tx.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, '1')", [SEEDED_KEY]).map(|_| ())
+    };
+    let seeded_flag: Option<String> = tx
+        .query_row("SELECT value FROM settings WHERE key = ?", [SEEDED_KEY], |r| r.get(0))
+        .optional()
+        .map_err(db_err)?;
+    if seeded_flag.is_some() {
+        return Ok(0);
+    }
+    let count: i64 = tx.query_row("SELECT COUNT(*) FROM books", [], |r| r.get(0)).map_err(db_err)?;
     if count > 0 {
-        return Ok(0); // already populated — nothing to seed.
+        // A library from a build that predates the flag: it was seeded then.
+        mark_seeded(&tx).map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
+        return Ok(0);
     }
 
     let tmp = std::env::temp_dir().join(format!("sc_seed_{}", std::process::id()));
     std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
 
-    let mut seeded = 0usize;
-    for (bytes, category) in crate::embedded_library::books() {
-        // Materialize the embedded bytes to a temp file so import_book can parse + copy.
-        let tmp_path = tmp.join(format!("book_{}.epub", seeded));
-        std::fs::write(&tmp_path, bytes).map_err(|e| e.to_string())?;
-        if let Ok(_r) = import_book(db, data_dir, &tmp_path.to_string_lossy(), category, false) {
-            seeded += 1;
-        } else {
-            eprintln!("seed failed for embedded book {}", seeded);
+    // Any failure aborts the whole seed: the transaction rolls back (nothing is
+    // marked seeded, so the next launch retries) and the files copied so far are
+    // removed. The embedded books are fixed and all parse (see the
+    // `all_embedded_books_parse` test), so a failure here is environmental.
+    let mut imported: Vec<i64> = Vec::new();
+    let outcome = (|| -> Result<(), String> {
+        for (i, (bytes, category)) in crate::embedded_library::books().into_iter().enumerate() {
+            // Materialize the embedded bytes to a temp file so import_book can parse + copy.
+            let tmp_path = tmp.join(format!("book_{}.epub", i));
+            std::fs::write(&tmp_path, bytes).map_err(|e| e.to_string())?;
+            let r = import_book(&tx, data_dir, &tmp_path.to_string_lossy(), category, false);
+            let _ = std::fs::remove_file(&tmp_path);
+            let r = r.map_err(|e| format!("embedded book {}: {}", i, e))?;
+            imported.push(r.id);
         }
-        let _ = std::fs::remove_file(&tmp_path);
-    }
-
+        Ok(())
+    })();
     let _ = std::fs::remove_dir_all(&tmp);
-    Ok(seeded)
+
+    // Delete copied files only while this transaction still holds SQLite's write
+    // lock: once it rolls back, another instance may reuse the same row ids
+    // (and so the same file names) for its own seed.
+    let remove_copied = |imported: &[i64]| {
+        for id in imported {
+            let _ = std::fs::remove_file(data_dir.join("books").join(format!("book_{}.epub", id)));
+            for ext in ["png", "jpg", "jpeg", "webp", "gif"] {
+                let _ = std::fs::remove_file(data_dir.join("covers").join(format!("{}.{}", id, ext)));
+            }
+        }
+    };
+    if let Err(e) = outcome.and_then(|_| mark_seeded(&tx).map_err(db_err)) {
+        remove_copied(&imported);
+        drop(tx); // rolls back
+        return Err(format!("seeding failed, will retry next launch: {}", e));
+    }
+    if let Err(e) = tx.commit() {
+        // Rare (the write lock is already ours). The rollback has released the
+        // lock, so files may now be racing another instance; still remove ours.
+        remove_copied(&imported);
+        return Err(format!("seeding failed, will retry next launch: {}", e));
+    }
+    Ok(imported.len())
 }
 
 /// Store each chapter's plain text in `book_chapters` for full-text search.
@@ -384,7 +519,7 @@ fn index_book_for_search(conn: &rusqlite::Connection, path: &PathBuf, category: 
         match build_bible_model(path.to_str().unwrap()) {
             Some(books) => {
                 let mut t = Vec::new();
-                for b in &books { for ch in &b.chapters { t.push(bible::chapter_text(b, ch)); } }
+                for b in books.iter() { for ch in &b.chapters { t.push(bible::chapter_text(b, ch)); } }
                 t
             }
             None => match epub_parser::all_chapter_texts(path.to_str().unwrap(), &parsed_chapters(path)) {
@@ -439,10 +574,9 @@ pub struct SearchHit {
 }
 
 #[tauri::command]
-pub fn search_books(state: State<'_, AppState>, query: String) -> Result<Vec<SearchHit>, String> {
-    let q = query.trim();
-    if q.is_empty() { return Ok(Vec::new()); }
-    let needle = q.to_lowercase();
+pub async fn search_books(state: State<'_, AppState>, query: String) -> Result<Vec<SearchHit>, String> {
+    let needle = query.trim();
+    if needle.is_empty() { return Ok(Vec::new()); }
 
     let conn = state.db.lock();
 
@@ -484,21 +618,21 @@ pub fn search_books(state: State<'_, AppState>, query: String) -> Result<Vec<Sea
 
     let mut hits: Vec<SearchHit> = Vec::new();
     for (id, title, author, category, _fp) in &books {
-        if title.to_lowercase().contains(&needle) {
+        if let Some(snippet) = highlight_first(title, needle) {
             hits.push(SearchHit {
                 book_id: *id, match_type: "title".into(), chapter_index: 0,
-                snippet: highlight_first(title, &needle), title: title.clone(), author: author.clone(), category: category.clone(),
+                snippet, title: title.clone(), author: author.clone(), category: category.clone(),
             });
-        } else if author.to_lowercase().contains(&needle) {
+        } else if let Some(snippet) = highlight_first(author, needle) {
             hits.push(SearchHit {
                 book_id: *id, match_type: "author".into(), chapter_index: 0,
-                snippet: highlight_first(author, &needle), title: title.clone(), author: author.clone(), category: category.clone(),
+                snippet, title: title.clone(), author: author.clone(), category: category.clone(),
             });
         }
         // Full-text: first matching chapter surfaces the book.
         if let Some(chs) = chapters_by_book.get(id) {
             for (ci, text) in chs {
-                if let Some(snippet) = snippet_around(text, &needle) {
+                if let Some(snippet) = snippet_around(text, needle) {
                     hits.push(SearchHit {
                         book_id: *id, match_type: "text".into(), chapter_index: *ci,
                         snippet, title: title.clone(), author: author.clone(), category: category.clone(),
@@ -512,59 +646,84 @@ pub fn search_books(state: State<'_, AppState>, query: String) -> Result<Vec<Sea
     Ok(hits)
 }
 
-/// Wrap the first case-insensitive occurrence of `needle` in <mark>.
-fn highlight_first(text: &str, needle_lower: &str) -> String {
+/// Case-insensitive search for `needle` in `text`. Returns `text` as chars plus the
+/// matched char range in the ORIGINAL text. Lowercasing can change a string's
+/// length (e.g. 'İ' becomes two chars), so matching runs on a lowered copy that
+/// remembers which original char each lowered char came from.
+fn find_ci(text: &str, needle: &str) -> Option<(Vec<char>, usize, usize)> {
     let chars: Vec<char> = text.chars().collect();
-    let lower: Vec<char> = text.to_lowercase().chars().collect();
-    let n: Vec<char> = needle_lower.chars().collect();
-    if n.is_empty() || lower.len() < n.len() { return text.to_string(); }
-    let start = (0..=lower.len() - n.len()).find(|&i| {
-        for k in 0..n.len() { if lower[i + k] != n[k] { return false; } }
-        true
-    });
-    match start {
-        Some(s) => {
-            let mut out = String::new();
-            out.push_str(&chars[..s].iter().collect::<String>());
-            out.push_str("<mark>");
-            out.extend(chars[s..s + n.len()].iter());
-            out.push_str("</mark>");
-            out.extend(chars[s + n.len()..].iter());
-            out
+    let mut lower: Vec<char> = Vec::with_capacity(chars.len());
+    let mut origin: Vec<usize> = Vec::with_capacity(chars.len());
+    for (i, c) in chars.iter().enumerate() {
+        for lc in c.to_lowercase() {
+            lower.push(lc);
+            origin.push(i);
         }
-        None => text.to_string(),
     }
+    let n: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
+    if n.is_empty() || lower.len() < n.len() { return None; }
+    let s = (0..=lower.len() - n.len()).find(|&i| lower[i..i + n.len()] == n[..])?;
+    let start = origin[s];
+    let end = origin[s + n.len() - 1] + 1;
+    Some((chars, start, end))
 }
 
-/// Build a short snippet centered on the first case-insensitive match, with <mark>.
-fn snippet_around(text: &str, needle_lower: &str) -> Option<String> {
-    let chars: Vec<char> = text.chars().collect();
-    let lower: Vec<char> = text.to_lowercase().chars().collect();
-    let n: Vec<char> = needle_lower.chars().collect();
-    if n.is_empty() || lower.len() < n.len() { return None; }
-    let start = (0..=lower.len() - n.len()).find(|&i| {
-        for k in 0..n.len() { if lower[i + k] != n[k] { return false; } }
-        true
-    })?;
-    const WIN_BEFORE: usize = 45;
-    let begin = start.saturating_sub(WIN_BEFORE);
-    let end = (start + n.len() + 60).min(chars.len());
-    let mut out = String::new();
-    if begin > 0 { out.push_str("…"); }
-    for i in begin..end {
-        if i == start { out.push_str("<mark>"); }
-        out.push(chars[i]);
-        if i + 1 == start + n.len() { out.push_str("</mark>"); }
+/// Escape text for safe insertion into HTML (search results are rendered as HTML
+/// so the <mark> tags show; everything else must stay inert text).
+fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
     }
-    if end < chars.len() { out.push_str("…"); }
+    out
+}
+
+/// Escaped HTML for chars[a..b].
+fn escaped_range(chars: &[char], a: usize, b: usize) -> String {
+    escape_html(&chars[a..b].iter().collect::<String>())
+}
+
+/// The whole of `text`, HTML-escaped, with its first case-insensitive match of
+/// `needle` wrapped in <mark>; `None` when there is no match.
+fn highlight_first(text: &str, needle: &str) -> Option<String> {
+    let (chars, start, end) = find_ci(text, needle)?;
+    Some(format!(
+        "{}<mark>{}</mark>{}",
+        escaped_range(&chars, 0, start),
+        escaped_range(&chars, start, end),
+        escaped_range(&chars, end, chars.len()),
+    ))
+}
+
+/// A short HTML-escaped snippet centered on the first case-insensitive match, with <mark>.
+fn snippet_around(text: &str, needle: &str) -> Option<String> {
+    let (chars, start, end) = find_ci(text, needle)?;
+    const WIN_BEFORE: usize = 45;
+    const WIN_AFTER: usize = 60;
+    let begin = start.saturating_sub(WIN_BEFORE);
+    let stop = (end + WIN_AFTER).min(chars.len());
+    let mut out = String::new();
+    if begin > 0 { out.push('…'); }
+    out.push_str(&escaped_range(&chars, begin, start));
+    out.push_str("<mark>");
+    out.push_str(&escaped_range(&chars, start, end));
+    out.push_str("</mark>");
+    out.push_str(&escaped_range(&chars, end, stop));
+    if stop < chars.len() { out.push('…'); }
     Some(out)
 }
 
-/// Deterministic daily pick: the same verse is returned all day, advancing one
-/// verse per calendar day (seeded by days-since-epoch). Returned from the first
-/// Bible in the library; `None` when there is no Bible or its file cannot be parsed.
+/// A random verse from a random Bible in the library, picked fresh on every call.
+/// `None` when there is no Bible or its file cannot be parsed.
 #[tauri::command]
-pub fn daily_verse(state: State<'_, AppState>) -> Result<Option<DailyVerse>, String> {
+pub async fn daily_verse(state: State<'_, AppState>) -> Result<Option<DailyVerse>, String> {
     let conn = state.db.lock();
     // Count available Bibles first.
     let count: i64 = conn
@@ -598,7 +757,7 @@ pub fn daily_verse(state: State<'_, AppState>) -> Result<Option<DailyVerse>, Str
     // matching get_chapters / get_bible_toc.
     let mut candidates: Vec<(usize, String, u32, u32, String)> = Vec::new();
     let mut flat_index = 0usize;
-    for b in &books {
+    for b in books.iter() {
         for ch in &b.chapters {
             for v in &ch.verses {
                 candidates.push((flat_index, b.name.clone(), ch.chapter_no, v.number, v.text.clone()));
@@ -629,7 +788,7 @@ pub fn daily_verse(state: State<'_, AppState>) -> Result<Option<DailyVerse>, Str
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-pub fn get_chapters(state: State<'_, AppState>, book_id: i64) -> Result<Vec<ChapterInfo>, String> {
+pub async fn get_chapters(state: State<'_, AppState>, book_id: i64) -> Result<Vec<ChapterInfo>, String> {
     let conn = state.db.lock();
     let (file_path, category): (String, String) = conn
         .query_row("SELECT file_path, category FROM books WHERE id = ?", [book_id], |r| {
@@ -642,7 +801,7 @@ pub fn get_chapters(state: State<'_, AppState>, book_id: i64) -> Result<Vec<Chap
     if category == "Bibles" {
         if let Some(books) = bible_model(&state, book_id, &file_path) {
             let mut out = Vec::new();
-            for b in &books {
+            for b in books.iter() {
                 for ch in &b.chapters {
                     out.push(ChapterInfo { index: out.len(), title: b.chapter_title(ch), href: String::new() });
                 }
@@ -651,17 +810,17 @@ pub fn get_chapters(state: State<'_, AppState>, book_id: i64) -> Result<Vec<Chap
         }
     }
 
-    let parsed = epub_parser::parse_epub(&file_path)?;
-    Ok(parsed.chapters.into_iter().enumerate().map(|(i, c)| ChapterInfo {
+    let chapters = spine_chapters(&state, book_id, &file_path)?;
+    Ok(chapters.iter().enumerate().map(|(i, c)| ChapterInfo {
         index: i,
-        title: c.title,
-        href: c.href,
+        title: c.title.clone(),
+        href: c.href.clone(),
     }).collect())
 }
 
 /// Book/Chapter/Verse table of contents for a normalized Bible.
 #[tauri::command]
-pub fn get_bible_toc(state: State<'_, AppState>, book_id: i64) -> Result<Vec<TocBook>, String> {
+pub async fn get_bible_toc(state: State<'_, AppState>, book_id: i64) -> Result<Vec<TocBook>, String> {
     let conn = state.db.lock();
     let (file_path, category): (String, String) = conn
         .query_row("SELECT file_path, category FROM books WHERE id = ?", [book_id], |r| {
@@ -674,7 +833,7 @@ pub fn get_bible_toc(state: State<'_, AppState>, book_id: i64) -> Result<Vec<Toc
 
     let Some(books) = bible_model(&state, book_id, &file_path) else { return Ok(Vec::new()); };
     let mut out: Vec<TocBook> = Vec::new();
-    for b in &books {
+    for b in books.iter() {
         let mut chapters = Vec::new();
         for ch in &b.chapters {
             chapters.push(TocChapter { index: out.iter().map(|x| x.chapters.len()).sum::<usize>() + chapters.len(), chapter_no: ch.chapter_no, verse_count: ch.verses.len() });
@@ -685,7 +844,7 @@ pub fn get_bible_toc(state: State<'_, AppState>, book_id: i64) -> Result<Vec<Toc
 }
 
 #[tauri::command]
-pub fn get_chapter_html(state: State<'_, AppState>, book_id: i64, chapter_index: usize) -> Result<String, String> {
+pub async fn get_chapter_html(state: State<'_, AppState>, book_id: i64, chapter_index: usize) -> Result<String, String> {
     let conn = state.db.lock();
     let (file_path, category): (String, String) = conn
         .query_row("SELECT file_path, category FROM books WHERE id = ?", [book_id], |r| {
@@ -698,7 +857,7 @@ pub fn get_chapter_html(state: State<'_, AppState>, book_id: i64, chapter_index:
     if category == "Bibles" {
         if let Some(books) = bible_model(&state, book_id, &file_path) {
             let mut idx = 0usize;
-            for b in &books {
+            for b in books.iter() {
                 for ch in &b.chapters {
                     if idx == chapter_index { return Ok(bible::render_chapter_html(b, ch)); }
                     idx += 1;
@@ -708,24 +867,39 @@ pub fn get_chapter_html(state: State<'_, AppState>, book_id: i64, chapter_index:
         }
     }
 
-    // Non-Bibles (or an unrecognized Bible layout): raw spine rendering.
-    let parsed = epub_parser::parse_epub(&file_path)?;
-    if chapter_index >= parsed.chapters.len() {
+    // Non-Bibles (or an unrecognized Bible layout): raw spine rendering, sanitized
+    // because book markup is untrusted and is rendered as live HTML.
+    let chapters = spine_chapters(&state, book_id, &file_path)?;
+    let Some(ch) = chapters.get(chapter_index) else {
         return Err("chapter index out of range".into());
-    }
-    Ok(epub_parser::read_chapter_html(&file_path, &parsed.chapters[chapter_index].href)?)
+    };
+    let raw = epub_parser::read_chapter_html(&file_path, &ch.href)?;
+    Ok(epub_parser::sanitize_html(&raw))
 }
 
-/// Build (and cache) the normalized chapter model for a Bible book.
-fn bible_model(state: &AppState, book_id: i64, file_path: &str) -> Option<Vec<bible::Book>> {
-    let mut cache = state.bibles.lock().expect("bibles cache poisoned");
-    if let Some(m) = cache.get(&book_id) { return Some(m.clone()); }
+/// The book's spine chapters, parsed once and cached (parse_epub opens every
+/// chapter to find its title, far too slow to repeat on each page turn).
+fn spine_chapters(state: &AppState, book_id: i64, file_path: &str) -> Result<Arc<Vec<epub_parser::Chapter>>, String> {
+    if let Some(c) = relock(&state.chapters).get(&book_id) { return Ok(c.clone()); }
+    let parsed = Arc::new(epub_parser::parse_epub(file_path)?.chapters);
+    let mut cache = relock(&state.chapters);
+    if cache.len() >= 32 { cache.clear(); }
+    cache.insert(book_id, parsed.clone());
+    Ok(parsed)
+}
 
-    let model = build_bible_model(file_path);
+/// Build (and cache) the normalized chapter model for a Bible book. Shared via
+/// `Arc` so a page turn does not copy the whole Bible.
+fn bible_model(state: &AppState, book_id: i64, file_path: &str) -> Option<Arc<Vec<bible::Book>>> {
+    if let Some(m) = relock(&state.bibles).get(&book_id) { return Some(m.clone()); }
+
+    // Parse without holding the lock so other Bibles stay usable meanwhile.
+    let model = Arc::new(build_bible_model(file_path)?);
+    let mut cache = relock(&state.bibles);
     // Keep a few Bibles warm (re-opening is instant) without holding the whole library.
-    if model.is_some() && cache.len() >= 8 { cache.clear(); }
-    if let Some(m) = &model { cache.insert(book_id, m.clone()); }
-    model
+    if cache.len() >= 8 { cache.clear(); }
+    cache.insert(book_id, model.clone());
+    Some(model)
 }
 
 /// Parse an EPUB into a canonical book/chapter/verse model. Tries the whole-Bible
@@ -733,11 +907,9 @@ fn bible_model(state: &AppState, book_id: i64, file_path: &str) -> Option<Vec<bi
 pub fn build_bible_model(file_path: &str) -> Option<Vec<bible::Book>> {
     let parsed = epub_parser::parse_epub(file_path).ok()?;
 
-    // Read every spine HTML file once into memory (avoids re-opening the zip).
-    let mut files: Vec<String> = Vec::new();
-    for ch in &parsed.chapters {
-        if let Ok(html) = epub_parser::read_chapter_html(file_path, &ch.href) { files.push(html); }
-    }
+    // Read every spine HTML file once into memory (one pass over the zip, no
+    // image inlining — this is for parsing, not display).
+    let files = epub_parser::all_chapter_raw(file_path, &parsed.chapters).ok()?;
 
     // Whole-bible in one file (escaped-XML or calibre layouts).
     for html in &files {
@@ -764,7 +936,7 @@ pub fn build_bible_model(file_path: &str) -> Option<Vec<bible::Book>> {
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-pub fn save_progress(state: State<'_, AppState>, book_id: i64, chapter_index: i32, scroll_offset: f64, percent: f64) -> Result<(), String> {
+pub async fn save_progress(state: State<'_, AppState>, book_id: i64, chapter_index: i32, scroll_offset: f64, percent: f64) -> Result<(), String> {
     let conn = state.db.lock();
     conn.execute(
         "INSERT INTO reading_progress (book_id, chapter_index, scroll_offset, percent, updated_at)
@@ -780,7 +952,7 @@ pub fn save_progress(state: State<'_, AppState>, book_id: i64, chapter_index: i3
 }
 
 #[tauri::command]
-pub fn get_progress(state: State<'_, AppState>, book_id: i64) -> Result<Option<ProgressRow>, String> {
+pub async fn get_progress(state: State<'_, AppState>, book_id: i64) -> Result<Option<ProgressRow>, String> {
     let conn = state.db.lock();
     match conn.query_row(
         "SELECT chapter_index, scroll_offset, percent, updated_at FROM reading_progress WHERE book_id = ?",
@@ -804,7 +976,7 @@ pub fn get_progress(state: State<'_, AppState>, book_id: i64) -> Result<Option<P
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-pub fn add_bookmark(state: State<'_, AppState>, book_id: i64, chapter_index: i32, scroll_offset: f64) -> Result<BookmarkRow, String> {
+pub async fn add_bookmark(state: State<'_, AppState>, book_id: i64, chapter_index: i32, scroll_offset: f64) -> Result<BookmarkRow, String> {
     let conn = state.db.lock();
     conn.execute(
         "INSERT INTO bookmarks (book_id, chapter_index, scroll_offset) VALUES (?, ?, ?)",
@@ -823,7 +995,7 @@ pub fn add_bookmark(state: State<'_, AppState>, book_id: i64, chapter_index: i32
 }
 
 #[tauri::command]
-pub fn list_bookmarks(state: State<'_, AppState>, book_id: i64) -> Result<Vec<BookmarkRow>, String> {
+pub async fn list_bookmarks(state: State<'_, AppState>, book_id: i64) -> Result<Vec<BookmarkRow>, String> {
     let conn = state.db.lock();
     let mut stmt = conn.prepare("SELECT id, book_id, chapter_index, scroll_offset, created_at FROM bookmarks WHERE book_id = ? ORDER BY created_at DESC").map_err(db_err)?;
     let rows = stmt.query_map([book_id], |r| {
@@ -841,7 +1013,7 @@ pub fn list_bookmarks(state: State<'_, AppState>, book_id: i64) -> Result<Vec<Bo
 }
 
 #[tauri::command]
-pub fn delete_bookmark(state: State<'_, AppState>, id: i64) -> Result<(), String> {
+pub async fn delete_bookmark(state: State<'_, AppState>, id: i64) -> Result<(), String> {
     let conn = state.db.lock();
     conn.execute("DELETE FROM bookmarks WHERE id = ?", [id]).map_err(db_err)?;
     Ok(())
@@ -876,7 +1048,7 @@ fn map_note_row(r: &rusqlite::Row) -> rusqlite::Result<NoteRow> {
 }
 
 #[tauri::command]
-pub fn add_highlight(state: State<'_, AppState>, book_id: i64, chapter_index: i32, scroll_offset: f64, text: String, verse_number: Option<i32>) -> Result<HighlightRow, String> {
+pub async fn add_highlight(state: State<'_, AppState>, book_id: i64, chapter_index: i32, scroll_offset: f64, text: String, verse_number: Option<i32>) -> Result<HighlightRow, String> {
     let conn = state.db.lock();
     conn.execute(
         "INSERT INTO highlights (book_id, chapter_index, scroll_offset, text, verse_number) VALUES (?, ?, ?, ?, ?)",
@@ -887,7 +1059,7 @@ pub fn add_highlight(state: State<'_, AppState>, book_id: i64, chapter_index: i3
 }
 
 #[tauri::command]
-pub fn list_highlights(state: State<'_, AppState>, book_id: i64) -> Result<Vec<HighlightRow>, String> {
+pub async fn list_highlights(state: State<'_, AppState>, book_id: i64) -> Result<Vec<HighlightRow>, String> {
     let conn = state.db.lock();
     let mut stmt = conn.prepare("SELECT id, book_id, chapter_index, scroll_offset, text, verse_number, created_at FROM highlights WHERE book_id = ? ORDER BY created_at DESC").map_err(db_err)?;
     let rows = stmt.query_map([book_id], map_highlight_row).map_err(db_err)?;
@@ -897,14 +1069,14 @@ pub fn list_highlights(state: State<'_, AppState>, book_id: i64) -> Result<Vec<H
 }
 
 #[tauri::command]
-pub fn delete_highlight(state: State<'_, AppState>, id: i64) -> Result<(), String> {
+pub async fn delete_highlight(state: State<'_, AppState>, id: i64) -> Result<(), String> {
     let conn = state.db.lock();
     conn.execute("DELETE FROM highlights WHERE id = ?", [id]).map_err(db_err)?;
     Ok(())
 }
 
 #[tauri::command]
-pub fn add_note(state: State<'_, AppState>, book_id: i64, chapter_index: i32, scroll_offset: f64, text: String, verse_number: Option<i32>) -> Result<NoteRow, String> {
+pub async fn add_note(state: State<'_, AppState>, book_id: i64, chapter_index: i32, scroll_offset: f64, text: String, verse_number: Option<i32>) -> Result<NoteRow, String> {
     let conn = state.db.lock();
     conn.execute(
         "INSERT INTO notes (book_id, chapter_index, scroll_offset, text, verse_number) VALUES (?, ?, ?, ?, ?)",
@@ -915,7 +1087,7 @@ pub fn add_note(state: State<'_, AppState>, book_id: i64, chapter_index: i32, sc
 }
 
 #[tauri::command]
-pub fn list_notes(state: State<'_, AppState>, book_id: i64) -> Result<Vec<NoteRow>, String> {
+pub async fn list_notes(state: State<'_, AppState>, book_id: i64) -> Result<Vec<NoteRow>, String> {
     let conn = state.db.lock();
     let mut stmt = conn.prepare("SELECT id, book_id, chapter_index, scroll_offset, text, verse_number, created_at FROM notes WHERE book_id = ? ORDER BY created_at DESC").map_err(db_err)?;
     let rows = stmt.query_map([book_id], map_note_row).map_err(db_err)?;
@@ -925,7 +1097,7 @@ pub fn list_notes(state: State<'_, AppState>, book_id: i64) -> Result<Vec<NoteRo
 }
 
 #[tauri::command]
-pub fn delete_note(state: State<'_, AppState>, id: i64) -> Result<(), String> {
+pub async fn delete_note(state: State<'_, AppState>, id: i64) -> Result<(), String> {
     let conn = state.db.lock();
     conn.execute("DELETE FROM notes WHERE id = ?", [id]).map_err(db_err)?;
     Ok(())
@@ -936,7 +1108,7 @@ pub fn delete_note(state: State<'_, AppState>, id: i64) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-pub fn get_setting(state: State<'_, AppState>, key: String) -> Result<Option<String>, String> {
+pub async fn get_setting(state: State<'_, AppState>, key: String) -> Result<Option<String>, String> {
     let conn = state.db.lock();
     match conn.query_row("SELECT value FROM settings WHERE key = ?", [key], |r| r.get(0)) {
         Ok(v) => Ok(Some(v)),
@@ -946,7 +1118,7 @@ pub fn get_setting(state: State<'_, AppState>, key: String) -> Result<Option<Str
 }
 
 #[tauri::command]
-pub fn set_setting(state: State<'_, AppState>, key: String, value: String) -> Result<(), String> {
+pub async fn set_setting(state: State<'_, AppState>, key: String, value: String) -> Result<(), String> {
     let conn = state.db.lock();
     conn.execute(
         "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -967,12 +1139,94 @@ mod tests {
         assert_eq!(natural_cmp("The Acts of the Apostles", "the acts of the apostles"), Ordering::Equal);
     }
 
+    /// Regression: search output is rendered as HTML, so book text must be escaped.
+    #[test]
+    fn search_snippets_are_escaped() {
+        let hl = highlight_first("<img src=x onerror=alert(1)> Grace", "grace").unwrap();
+        assert_eq!(hl, "&lt;img src=x onerror=alert(1)&gt; <mark>Grace</mark>");
+        let sn = snippet_around("a <b>bold</b> & faith", "faith").unwrap();
+        assert!(sn.contains("&lt;b&gt;") && sn.contains("&amp;") && sn.ends_with("<mark>faith</mark>"), "{sn}");
+        assert!(highlight_first("nothing here", "grace").is_none());
+    }
+
+    /// Regression: lowercasing 'İ' yields two chars, which used to misalign indices
+    /// and panic while the database lock was held.
+    #[test]
+    fn search_handles_length_changing_lowercase() {
+        assert_eq!(highlight_first("İİİ Book", "book").unwrap(), "İİİ <mark>Book</mark>");
+        assert_eq!(highlight_first("İstanbul", "İSTAN").unwrap(), "<mark>İstan</mark>bul");
+        assert!(snippet_around(&"İ".repeat(200), "x").is_none());
+        let long = format!("{}grace", "İ".repeat(200));
+        assert!(snippet_around(&long, "GRACE").unwrap().contains("<mark>grace</mark>"));
+    }
+
+    /// Seeding is all-or-nothing, so every embedded book must import cleanly.
+    #[test]
+    fn all_embedded_books_parse() {
+        let tmp = std::env::temp_dir().join(format!("sc_embedded_test_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        for (i, (bytes, _cat)) in crate::embedded_library::books().into_iter().enumerate() {
+            let p = tmp.join(format!("b{}.epub", i));
+            std::fs::write(&p, bytes).unwrap();
+            let parsed = epub_parser::parse_epub(p.to_str().unwrap());
+            assert!(parsed.is_ok(), "embedded book {} failed to parse: {:?}", i, parsed.err());
+            let _ = std::fs::remove_file(&p);
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Write a minimal valid EPUB (container, OPF, one chapter) for tests.
+    fn write_test_epub(path: &std::path::Path) {
+        use std::io::Write;
+        let mut w = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        let o = zip::write::SimpleFileOptions::default();
+        w.start_file("META-INF/container.xml", o).unwrap();
+        w.write_all(br#"<container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>"#).unwrap();
+        w.start_file("OEBPS/content.opf", o).unwrap();
+        w.write_all(br#"<package><metadata><dc:title>Test Book</dc:title><dc:creator>A</dc:creator></metadata>
+            <manifest><item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/></manifest>
+            <spine><itemref idref="c1"/></spine></package>"#).unwrap();
+        w.start_file("OEBPS/c1.xhtml", o).unwrap();
+        w.write_all(b"<html><body><h1>One</h1><p>Hello</p></body></html>").unwrap();
+        w.finish().unwrap();
+    }
+
+    /// Imports are all-or-nothing: a failure after the row is inserted rolls it back.
+    #[test]
+    fn failed_import_leaves_no_row() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::Db::migrate(&conn).unwrap();
+        let tmp = std::env::temp_dir().join(format!("sc_import_test_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let epub = tmp.join("ok.epub");
+        write_test_epub(&epub);
+
+        // A data "dir" that is really a file makes creating books/ fail after the INSERT.
+        let not_a_dir = tmp.join("not_a_dir");
+        std::fs::write(&not_a_dir, b"x").unwrap();
+        assert!(import_book(&conn, &not_a_dir, epub.to_str().unwrap(), "Devotionals", false).is_err());
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM books", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0, "failed import left a row behind");
+
+        // And the same book imports cleanly into a real directory.
+        let data = tmp.join("data");
+        let r = import_book(&conn, &data, epub.to_str().unwrap(), "Devotionals", true).unwrap();
+        assert_eq!(r.title, "Test Book");
+        let fp: String = conn.query_row("SELECT file_path FROM books WHERE id = ?", [r.id], |r| r.get(0)).unwrap();
+        assert!(std::path::Path::new(&fp).exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     /// Real-data regression: run the full normalization pipeline against every Bible
     /// EPUB in the user's library and assert canonical structure (66 books / 1189
     /// chapters, correct first/last book names). Skips gracefully if a file is absent.
     #[test]
     fn normalizes_real_bible_epubs() {
-        let dir = r"C:\Users\Spud\Documents\AI Projects\Books\Bibles";
+        // Point SC_TEST_BIBLE_DIR at a folder holding the Bible EPUBs below to run this.
+        let Ok(dir) = std::env::var("SC_TEST_BIBLE_DIR") else {
+            eprintln!("skipping: set SC_TEST_BIBLE_DIR to a folder of Bible EPUBs to run");
+            return;
+        };
         for name in [
             "King James Version.epub",
             "New International Version.epub",

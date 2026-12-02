@@ -91,3 +91,9 @@ export interface DailyVerse {
   verse_number: number;
   text: string;
 }
+
+/** Outcome of `import_epubs`: books added, and files that could not be imported. */
+export interface ImportReport {
+  imported: { id: number; title: string; author: string; category: string }[];
+  failed: { path: string; error: string }[];
+}

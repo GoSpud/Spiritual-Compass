@@ -1,5 +1,7 @@
 import { useEffect, useCallback, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { invokeSerial } from "./ipc";
 import { LibraryView } from "./components/Library/LibraryView";
 import { ReaderView } from "./components/Reader/ReaderView";
 import type { BookWithProgress } from "./types";
@@ -7,7 +9,7 @@ import type { BookWithProgress } from "./types";
 // Remember which book was last opened so the library can offer a
 // "Continue reading" card. Persisted via the settings KV.
 function rememberLastRead(book: BookWithProgress) {
-  invoke("set_setting", { key: "lastBookId", value: String(book.id) }).catch(() => {});
+  invokeSerial("set_setting", { key: "lastBookId", value: String(book.id) }).catch(() => {});
 }
 
 export default function App() {
@@ -26,8 +28,43 @@ export default function App() {
     }
   }, []);
 
-  // Load books once on first mount.
-  useEffect(() => { void loadBooks(); }, [loadBooks]);
+  // First launch sets up the bundled library in the background. Show a notice
+  // while it runs and load the books once it reports ready.
+  // null = not known yet: render nothing, so the library does not mount (and
+  // queue DB calls behind the seed) or flash empty before we know.
+  const [seeding, setSeeding] = useState<boolean | null>(null);
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let disposed = false;
+    let ready = false;
+    (async () => {
+      // Subscribe before asking, so a finish in between is not missed.
+      const off = await listen("library-ready", () => {
+        ready = true;
+        setSeeding(false);
+        void loadBooks();
+      });
+      if (disposed) { off(); return; }
+      unlisten = off;
+      const busy = await invoke<boolean>("library_seeding").catch(() => false);
+      // The event may have arrived while we were asking; it wins.
+      if (disposed || ready) return;
+      setSeeding(busy);
+      if (!busy) void loadBooks();
+    })();
+    return () => { disposed = true; unlisten?.(); };
+  }, [loadBooks]);
+
+  if (seeding === null) return null;
+  if (seeding) {
+    return (
+      <div className="h-full flex flex-col items-center justify-center gap-3" style={{ color: "var(--text-muted)" }}>
+        <span className="inline-block h-6 w-6 animate-spin rounded-full border-2 border-t-transparent" style={{ borderColor: "var(--accent)" }} />
+        <p className="text-sm">Setting up your library…</p>
+        <p className="text-xs opacity-70">This happens only on first launch.</p>
+      </div>
+    );
+  }
 
   return openBook ? (
     <ReaderView

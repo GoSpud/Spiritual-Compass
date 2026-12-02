@@ -1,8 +1,0 @@
-{
-  "bundle": {
-    "nsis": {
-      "installerIcon": "icons/icon.ico",
-      "languages": ["English"]
-    }
-  }
-}

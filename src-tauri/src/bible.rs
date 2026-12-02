@@ -356,6 +356,6 @@ mod tests {
         };
         let html = render_chapter_html(&book, &book.chapters[0]);
         assert!(html.contains("Exodus 3"));
-        assert!(html.contains("<span class=\"bible-vnum\">1</span>"));
+        assert!(html.contains("<span class=\"bible-vnum\" data-verse=\"1\">1</span>"));
     }
 }

@@ -9,16 +9,26 @@ impl Db {
     /// Open (or create) the database at `path` and ensure all tables exist.
     pub fn new(path: &str) -> Result<Self> {
         let conn = Connection::open(path)?;
+        // SQLite only enforces REFERENCES ... ON DELETE CASCADE when this is on,
+        // and the setting is per connection.
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        // A second app instance waits for the first (e.g. during first-launch
+        // seeding) instead of failing immediately with SQLITE_BUSY.
+        conn.busy_timeout(std::time::Duration::from_secs(30))?;
         Self::migrate(&conn)?;
         Ok(Self(Mutex::new(conn)))
     }
 
     /// Lock the connection for a read/write operation.
+    ///
+    /// A panic in one command must not take down every later command, so a
+    /// poisoned lock is recovered: SQLite keeps the connection consistent and
+    /// any open transaction rolls back when its guard drops.
     pub fn lock(&self) -> MutexGuard<'_, Connection> {
-        self.0.lock().expect("database is poisoned")
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn migrate(conn: &Connection) -> Result<()> {
+    pub(crate) fn migrate(conn: &Connection) -> Result<()> {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS books (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -82,7 +92,19 @@ impl Db {
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
-            );",
+            );
+
+            -- Earlier builds could leave a row with no file when an import's
+            -- copy step failed. Such a book can never be opened.
+            DELETE FROM books WHERE file_path = '';
+
+            -- Earlier builds ran without foreign_keys, so deleting a book left
+            -- its child rows behind. Remove those orphans.
+            DELETE FROM reading_progress WHERE book_id NOT IN (SELECT id FROM books);
+            DELETE FROM bookmarks WHERE book_id NOT IN (SELECT id FROM books);
+            DELETE FROM highlights WHERE book_id NOT IN (SELECT id FROM books);
+            DELETE FROM notes WHERE book_id NOT IN (SELECT id FROM books);
+            DELETE FROM book_chapters WHERE book_id NOT IN (SELECT id FROM books);",
         )?;
         Ok(())
     }

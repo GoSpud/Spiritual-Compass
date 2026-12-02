@@ -84,12 +84,48 @@ pub fn parse_epub(path: &str) -> Result<ParsedEpub, String> {
 }
 
 /// Read one chapter's HTML with all local images inlined as data URIs.
+/// The result is raw book markup: pass it through [`sanitize_html`] before it
+/// reaches the webview.
 pub fn read_chapter_html(path: &str, href: &str) -> Result<String, String> {
     let mut zip = open_zip(path)?;
     let html = read_entry(&mut zip, href).ok_or_else(|| "chapter not found in archive".to_string())?;
     let text = String::from_utf8_lossy(&html);
     let base_dir = dir_of(href);
     Ok(inline_assets(&text, &base_dir, &mut zip))
+}
+
+/// Read every chapter's raw markup (no image inlining) in one pass over the archive.
+/// Used for parsing, never for display.
+pub fn all_chapter_raw(path: &str, chapters: &[Chapter]) -> Result<Vec<String>, String> {
+    let mut zip = open_zip(path)?;
+    let mut total: u64 = 0;
+    let mut out = Vec::with_capacity(chapters.len());
+    for ch in chapters {
+        let Some(bytes) = read_entry(&mut zip, &ch.href) else { continue };
+        // Each entry is capped, but many of them could still add up.
+        total += bytes.len() as u64;
+        if total > MAX_BOOK_TEXT_BYTES {
+            return Err("book text is too large".into());
+        }
+        out.push(String::from_utf8_lossy(&bytes).into_owned());
+    }
+    Ok(out)
+}
+
+/// Strip everything executable from book markup before it is rendered with
+/// `dangerouslySetInnerHTML`: scripts, event-handler attributes, `javascript:`
+/// URLs, `<style>` blocks (which would restyle the whole app), and so on.
+/// Keeps ordinary formatting, classes/ids, inline styles and inlined images.
+pub fn sanitize_html(html: &str) -> String {
+    let mut b = ammonia::Builder::default();
+    b.add_tags(&["section", "main"])
+        .add_generic_attributes(&["class", "id", "style", "dir"])
+        // EPUB 2 books mark link targets with <a name="..."> instead of id.
+        .add_tag_attributes("a", &["name"])
+        .add_url_schemes(&["data"])
+        // The page <title> would otherwise survive as stray visible text.
+        .add_clean_content_tags(&["title"]);
+    b.clean(html).to_string()
 }
 
 /// Read every chapter as plain text in one pass (for indexing / full-text search).
@@ -134,15 +170,29 @@ fn open_zip(path: &str) -> Result<ZipArchive<std::fs::File>, String> {
     zip::ZipArchive::new(file).map_err(|e| format!("not a valid EPUB archive: {}", e))
 }
 
+/// Largest single archive entry we will decompress. Whole-Bible EPUBs keep the
+/// entire text in one file (a few MB), so this leaves plenty of headroom while
+/// stopping a tiny "zip bomb" entry from exhausting memory.
+const MAX_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Largest total of chapter text read at once (whole-book parsing).
+const MAX_BOOK_TEXT_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Try several common spellings of an entry name.
-fn read_entry<'a>(zip: &mut ZipArchive<std::fs::File>, name: &'a str) -> Option<Vec<u8>> {
+fn read_entry(zip: &mut ZipArchive<std::fs::File>, name: &str) -> Option<Vec<u8>> {
     let candidates = [name.to_string(), format!("/{}", name), percent_decode(name)];
     for cand in &candidates {
-        if let Ok(mut f) = zip.by_name(cand) {
+        if let Ok(f) = zip.by_name(cand) {
+            if f.size() > MAX_ENTRY_BYTES {
+                return None;
+            }
+            // The declared size can lie, so also cap what we actually read.
             let mut buf = Vec::new();
-            if f.read_to_end(&mut buf).is_ok() {
+            let mut limited = f.take(MAX_ENTRY_BYTES + 1);
+            if limited.read_to_end(&mut buf).is_ok() && buf.len() as u64 <= MAX_ENTRY_BYTES {
                 return Some(buf);
             }
+            return None;
         }
     }
     None
@@ -362,11 +412,12 @@ mod tests {
     /// that parsing succeeds and yields coherent, non-empty structure.
     #[test]
     fn parse_real_epub() {
-        let path = r"C:\Users\Spud\AppData\Local\com.spud.spiritualcompass\books\book_0.epub";
-        if !std::path::Path::new(path).exists() {
-            eprintln!("skipping: no test epub at {}", path);
+        // Point SC_TEST_EPUB at any .epub to run this test.
+        let Ok(path) = std::env::var("SC_TEST_EPUB") else {
+            eprintln!("skipping: set SC_TEST_EPUB to an .epub file to run");
             return;
-        }
+        };
+        let path = path.as_str();
         let parsed = parse_epub(path).expect("parse should succeed");
         assert!(!parsed.title.trim().is_empty(), "title empty");
         assert!(parsed.chapters.len() > 0, "no chapters found");
@@ -383,5 +434,48 @@ mod tests {
         let text = strip_to_text(html);
         assert!(!text.contains("x=1"), "script content should be stripped");
         assert!(text.contains("Hello World"), "visible text missing: {}", text);
+    }
+
+    /// Regression: book markup must not be able to run script in the webview.
+    #[test]
+    fn sanitizer_removes_script_vectors() {
+        let html = r#"<html><head><title>T</title><style>body{display:none}</style></head><body>
+            <h1 class="c" id="x">Chapter</h1>
+            <img src="data:image/png;base64,AAAA" onerror="alert(1)">
+            <a href="javascript:alert(1)">bad</a>
+            <a name="n1">target</a>
+            <script>alert(2)</script>
+            <p style="text-align:center" onclick="alert(3)">Text</p></body></html>"#;
+        let out = sanitize_html(html);
+        for bad in ["onerror", "onclick", "javascript:", "<script", "alert(2)", "<style", "display:none"] {
+            assert!(!out.contains(bad), "sanitized output still contains {bad:?}: {out}");
+        }
+        assert!(out.contains("data:image/png;base64,AAAA"), "inlined image dropped: {out}");
+        assert!(out.contains(r#"class="c""#) && out.contains(r#"id="x""#), "class/id dropped: {out}");
+        assert!(out.contains("text-align:center"), "inline style dropped: {out}");
+        assert!(out.contains(r#"name="n1""#), "link target name dropped: {out}");
+        assert!(!out.contains(">T<"), "page title leaked as text: {out}");
+    }
+
+    #[test]
+    fn oversized_entries_are_refused() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("sc_zip_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bomb.zip");
+        {
+            let mut w = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+            let opts = zip::write::SimpleFileOptions::default();
+            w.start_file("big.xhtml", opts).unwrap();
+            let chunk = vec![b'a'; 1024 * 1024];
+            for _ in 0..(MAX_ENTRY_BYTES / chunk.len() as u64 + 1) { w.write_all(&chunk).unwrap(); }
+            w.start_file("small.xhtml", opts).unwrap();
+            w.write_all(b"<p>ok</p>").unwrap();
+            w.finish().unwrap();
+        }
+        let mut z = open_zip(path.to_str().unwrap()).unwrap();
+        assert!(read_entry(&mut z, "big.xhtml").is_none());
+        assert_eq!(read_entry(&mut z, "small.xhtml").as_deref(), Some(&b"<p>ok</p>"[..]));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
