@@ -50,6 +50,31 @@ export interface BookWithProgress extends Book {
   percent: number | null;
 }
 
+/**
+ * Marker colours for highlights. `bg` is what paints the passage in the reader
+ * and the swatch in the notes drawer; `name` is what gets stored, whitelisted
+ * against `HL_COLORS` in src-tauri/src/commands.rs.
+ */
+export interface HighlightColor {
+  name: string;
+  bg: string;
+  /** Text colour that stays readable on `bg`. */
+  fg: string;
+}
+
+export const HL_COLORS: HighlightColor[] = [
+  { name: "yellow", bg: "#ffe9a8", fg: "#1c1a17" },
+  { name: "green",  bg: "#c6ecc0", fg: "#14260f" },
+  { name: "blue",   bg: "#c2ddf7", fg: "#0d1f33" },
+  { name: "pink",   bg: "#f6c9dc", fg: "#33101c" },
+  { name: "orange", bg: "#ffd3b0", fg: "#33190a" },
+  { name: "purple", bg: "#dcd0f2", fg: "#1f1440" },
+];
+
+export function hlColor(name: string): HighlightColor {
+  return HL_COLORS.find((c) => c.name === name) ?? HL_COLORS[0]!;
+}
+
 export interface Highlight {
   id: number;
   book_id: number;
@@ -57,6 +82,9 @@ export interface Highlight {
   scroll_offset: number;
   text: string;
   verse_number: number | null;
+  color: string;
+  /** Which repeat of this text on the page was marked (0 = first). */
+  ordinal: number | null;
   created_at: string;
 }
 
@@ -69,6 +97,13 @@ export interface Note {
   verse_number: number | null;
   created_at: string;
 }
+
+/**
+ * How many books' passages a search reports at most. Mirrors `MAX_TEXT_HITS`
+ * in src-tauri/src/commands.rs; the library view uses it to say when a long
+ * list was cut short.
+ */
+export const MAX_TEXT_SEARCH_HITS = 50;
 
 /** One full-text search hit across the library. */
 export interface SearchHit {

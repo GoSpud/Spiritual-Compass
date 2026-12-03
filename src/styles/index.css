@@ -603,3 +603,69 @@ body {
   color: var(--text-muted);
 }
 
+
+/* Library search results */
+.search-summary {
+  font-size: 0.72rem;
+  margin-bottom: 0.6rem;
+  color: var(--text-muted);
+}
+.search-result {
+  display: block;
+  width: 100%;
+  text-align: left;
+  padding: 0.8rem 0.95rem;
+  border: 1px solid var(--border);
+  border-radius: 0.75rem;
+  background: var(--surface);
+  cursor: pointer;
+  transition: background 160ms ease, transform 160ms ease;
+}
+.search-result:hover:not(:disabled) { background: var(--bg-elevated); transform: translateY(-1px); }
+.search-result:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.search-result:disabled { cursor: default; }
+.search-result-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+.search-result-title { font-size: 0.9rem; font-weight: 600; color: var(--text); }
+.search-result-tag {
+  flex-shrink: 0;
+  font-size: 0.62rem;
+  font-weight: 600;
+  padding: 0.1rem 0.4rem;
+  border-radius: 0.35rem;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.search-result-meta { font-size: 0.72rem; color: var(--text-muted); }
+.search-result-snippet {
+  margin-top: 0.4rem;
+  font-size: 0.85rem;
+  line-height: 1.5;
+  color: var(--text-muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+/* Search snippets wrap the matched words in <mark>. The browser's default
+   yellow clashes with the paper/dark themes, so use the app accent. */
+mark {
+  background: var(--accent-soft);
+  color: var(--text);
+  border-radius: 3px;
+  padding: 0 2px;
+}
+
+/* Highlights painted back onto the page text (see highlightMarks.ts). The colour
+   comes from the marker the reader picked, set inline per <mark>; this just
+   keeps the shape right when a highlight wraps across lines or paragraphs. */
+mark.sc-hl {
+  border-radius: 3px;
+  padding: 0.05em 0.12em;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}

@@ -1,9 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { invokeSerial } from "../../ipc";
 import { open } from "@tauri-apps/plugin-dialog";
 import type { BookWithProgress, Category, SearchHit, DailyVerse, ImportReport } from "../../types";
-import { CATEGORIES, categoryLabel } from "../../types";
+import { CATEGORIES, MAX_TEXT_SEARCH_HITS, categoryLabel } from "../../types";
 import { BookCard } from "./BookCard";
 import { ImportDialog } from "./ImportDialog";
 import { useTheme } from "../../theme/ThemeProvider";
@@ -22,14 +21,16 @@ const FILTER_ICONS: Record<Filter, string> = {
 // Books per shelf row — each row is rendered as books standing on a plank.
 const PER_SHELF = 6;
 
-export function LibraryView({ books, onBookChanged, onOpenBook, onOpenAt }: {
+export function LibraryView({ books, filter, onFilterChange, onBookChanged, onOpenBook, onOpenAt }: {
   books: BookWithProgress[];
+  /** The visible category — owned by App so it survives a trip into the reader. */
+  filter: Filter;
+  onFilterChange: (f: Filter) => void;
   onBookChanged: () => void;
   onOpenBook: (b: BookWithProgress) => void;
   onOpenAt?: (b: BookWithProgress, chapterIndex: number) => void;
 }) {
   const { theme, setTheme } = useTheme();
-  const [filter, setFilter] = useState<Filter>(() => "EGW Library");
   const [search, setSearch] = useState("");
   const [importing, setImporting] = useState(false);
   // Files the last import could not add, shown until dismissed.
@@ -43,6 +44,9 @@ export function LibraryView({ books, onBookChanged, onOpenBook, onOpenAt }: {
   const [hits, setHits] = useState<SearchHit[] | null>(null);
   // Search result cache (query -> results) to avoid repeated backend calls.
   const searchCacheRef = useRef<Map<string, SearchHit[]>>(new Map());
+  // Bumped whenever the library changes, so cached (now stale) results are
+  // dropped and the current query is re-run against the new books.
+  const [searchEpoch, setSearchEpoch] = useState(0);
   // Keyboard navigation for book cards.
   const [focusedBookId, setFocusedBookId] = useState<number | null>(null);
 
@@ -52,26 +56,10 @@ export function LibraryView({ books, onBookChanged, onOpenBook, onOpenAt }: {
 
   const isSearching = search.trim().length > 0;
 
-  // Restore last-used category filter from settings.
-  useEffect(() => {
-    invoke<string>("get_setting", { key: "lastFilter" })
-      .then((saved: string) => {
-        if (CATEGORIES.includes(saved as Filter)) setFilter(saved as Filter);
-      })
-      .catch(() => {});
-  }, []);
-
-  // Persist category filter whenever it changes (skip the initial mount
-  // so we don't overwrite the saved value with the default "EGW Library").
-  const hasLoaded = useRef(false);
-
-  useEffect(() => {
-    if (hasLoaded.current) {
-      invokeSerial("set_setting", { key: "lastFilter", value: filter }).catch(() => {});
-    } else {
-      hasLoaded.current = true;
-    }
-  }, [filter]);
+  // Search results replace the shelves in the same scrolling panel, so scroll
+  // back to the top when they take over (and when the shelves come back).
+  const mainRef = useRef<HTMLElement>(null);
+  useEffect(() => { mainRef.current?.scrollTo({ top: 0 }); }, [isSearching]);
 
   // Fetch today's daily verse once on mount.
   useEffect(() => {
@@ -80,7 +68,15 @@ export function LibraryView({ books, onBookChanged, onOpenBook, onOpenAt }: {
       .catch(() => setDaily(null));
   }, []);
 
-  // Run full-text search as the user types (debounced).
+  // Imports and deletes change what search can return, so drop the cached
+  // results and re-run whatever is currently typed.
+  useEffect(() => {
+    searchCacheRef.current.clear();
+    setSearchEpoch((n) => n + 1);
+  }, [books]);
+
+  // Run full-text search as the user types (debounced). The delay only batches
+  // keystrokes - a query itself answers in milliseconds off the full-text index.
   useEffect(() => {
     if (!isSearching) { setHits(null); return; }
     const q = search.trim();
@@ -96,9 +92,9 @@ export function LibraryView({ books, onBookChanged, onOpenBook, onOpenAt }: {
         console.error("search failed", e);
         if (!cancelled) setHits([]);
       }
-    }, 400);
+    }, 220);
     return () => { cancelled = true; clearTimeout(t); };
-  }, [search, isSearching]);
+  }, [search, isSearching, searchEpoch]);
 
   const visible = useMemo(
     () => books.filter((b) => b.category === filter),
@@ -156,7 +152,7 @@ export function LibraryView({ books, onBookChanged, onOpenBook, onOpenAt }: {
       setImportFailures(report.failed);
       await onBookChanged();
       // Jump to the chosen category so the user sees their books land there.
-      setFilter(pickCategory);
+      onFilterChange(pickCategory);
     } catch (e) {
       console.error("import failed", e);
       setImportFailures(pendingPaths.map((path) => ({ path, error: String(e) })));
@@ -179,7 +175,7 @@ export function LibraryView({ books, onBookChanged, onOpenBook, onOpenAt }: {
           {FILTERS.map((f) => (
             <button
               key={f}
-              onClick={() => setFilter(f)}
+              onClick={() => onFilterChange(f)}
               className={`filter-btn ${filter === f ? "is-active" : ""}`}
               aria-pressed={filter === f}
             >
@@ -213,7 +209,7 @@ export function LibraryView({ books, onBookChanged, onOpenBook, onOpenAt }: {
       </aside>
 
       {/* Main */}
-      <main className="flex-1 overflow-y-auto">
+      <main className="flex-1 overflow-y-auto" ref={mainRef}>
         <header className="sticky top-0 z-10 flex items-center justify-between px-6 py-4 themed-surface" style={{ background: "var(--bg)" }}>
           <h1 className="text-lg font-semibold">{categoryLabel(filter)}</h1>
           <button
@@ -272,7 +268,10 @@ export function LibraryView({ books, onBookChanged, onOpenBook, onOpenAt }: {
             ) : hits.length === 0 ? (
               <EmptyState filter={filter} onImport={pickFiles} noResults={search.trim()} />
             ) : (
-              <SearchResults hits={hits} books={books} onOpenAt={(b, ch) => onOpenAt?.(b, ch)} onOpenBook={onOpenBook} />
+              <>
+                <SearchSummary hits={hits} query={search.trim()} />
+                <SearchResults hits={hits} books={books} onOpenAt={(b, ch) => onOpenAt?.(b, ch)} onOpenBook={onOpenBook} />
+              </>
             )
           ) : visible.length === 0 ? (
             <EmptyState filter={filter} onImport={pickFiles} />
@@ -392,6 +391,20 @@ function EmptyState({ filter, onImport, noResults }: { filter: Filter; onImport:
   );
 }
 
+/** How many books a search found, and whether the passage list was cut short. */
+function SearchSummary({ hits, query }: { hits: SearchHit[]; query: string }) {
+  const bookCount = new Set(hits.map((h) => h.book_id)).size;
+  const passageCount = hits.filter((h) => h.matchType === "text").length;
+  return (
+    <p className="search-summary">
+      {bookCount} {bookCount === 1 ? "book" : "books"} match “{query}”
+      {passageCount >= MAX_TEXT_SEARCH_HITS
+        ? ` · showing the ${MAX_TEXT_SEARCH_HITS} books with the closest passages`
+        : ""}
+    </p>
+  );
+}
+
 function SearchResults({ hits, books, onOpenAt, onOpenBook }: {
   hits: SearchHit[];
   books: BookWithProgress[];
@@ -408,29 +421,44 @@ function SearchResults({ hits, books, onOpenAt, onOpenBook }: {
   return (
     <div className="space-y-3">
       {[...byBook.entries()].map(([bookId, bookHits]) => {
+        // A hit carries its own title/author/category, so the row still renders
+        // if the book list hasn't arrived (or no longer has that book). Only
+        // opening the book needs the full record, which has the file path.
         const book = books.find((b) => b.id === bookId);
-        if (!book) return null;
-        // Prefer a text hit so we can jump to the matching chapter.
+        // Prefer a text hit so clicking can jump to the matching chapter.
         const textHit = bookHits.find((h) => h.matchType === "text");
         const first = bookHits[0];
+        const title = book?.title ?? first.title;
+        const author = book?.author ?? first.author;
+        const category = book?.category ?? first.category;
         return (
           <button
             key={bookId}
-            onClick={() => onOpenAt && textHit ? onOpenAt(book, textHit.chapterIndex) : onOpenBook(book)}
-            className="w-full text-left rounded-xl p-4 themed-surface transition-colors hover:bg-black/5 dark:hover:bg-white/10"
-            style={{ background: "var(--surface)", border: "1px solid var(--border)" }}
+            onClick={() => book && (textHit && onOpenAt ? onOpenAt(book, textHit.chapterIndex) : onOpenBook(book))}
+            disabled={!book}
+            title={book ? undefined : "Still loading this book — try again in a moment"}
+            className="search-result"
           >
-            <div className="flex items-center justify-between gap-3">
-              <p className="text-sm font-medium truncate">{book.title}</p>
-              <span
-                className="shrink-0 text-[10px] px-1.5 py-0.5 rounded font-medium"
-                style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
-              >
+            <div className="search-result-head">
+              <p className="search-result-title truncate">
+                {first.matchType === "title"
+                  ? <span dangerouslySetInnerHTML={{ __html: first.snippet }} />
+                  : title}
+              </p>
+              <span className="search-result-tag">
                 {first.matchType === "text" ? "in text" : first.matchType}
               </span>
             </div>
-            <p className="mt-1.5 text-sm leading-relaxed line-clamp-3" style={{ color: "var(--text-muted)" }}
-               dangerouslySetInnerHTML={{ __html: first.snippet }} />
+            <p className="search-result-meta truncate">
+              {first.matchType === "author"
+                ? <span dangerouslySetInnerHTML={{ __html: first.snippet }} />
+                : author || "Unknown author"}
+              {" · "}{categoryLabel(category)}
+            </p>
+            {textHit && (
+              <p className="search-result-snippet"
+                 dangerouslySetInnerHTML={{ __html: textHit.snippet }} />
+            )}
           </button>
         );
       })}

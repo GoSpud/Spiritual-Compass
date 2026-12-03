@@ -4,7 +4,8 @@ import { listen } from "@tauri-apps/api/event";
 import { invokeSerial } from "./ipc";
 import { LibraryView } from "./components/Library/LibraryView";
 import { ReaderView } from "./components/Reader/ReaderView";
-import type { BookWithProgress } from "./types";
+import type { BookWithProgress, Category } from "./types";
+import { CATEGORIES } from "./types";
 
 // Remember which book was last opened so the library can offer a
 // "Continue reading" card. Persisted via the settings KV.
@@ -18,6 +19,23 @@ export default function App() {
   const [initialChapter, setInitialChapter] = useState<number | null>(null);
   // Lifted books state — persists across unmount/remount when navigating to/from reader.
   const [books, setBooks] = useState<BookWithProgress[]>([]);
+
+  // The visible category lives here rather than in LibraryView so it survives a
+  // trip into the reader: LibraryView unmounts on open, and if the filter lived
+  // there it would reset to the default and flash "EGW Library" before the
+  // saved value was read back from settings. Loaded once, kept for the session.
+  const [filter, setFilter] = useState<Category>("EGW Library");
+  useEffect(() => {
+    invoke<string>("get_setting", { key: "lastFilter" })
+      .then((saved: string) => {
+        if (CATEGORIES.includes(saved as Category)) setFilter(saved as Category);
+      })
+      .catch(() => {});
+  }, []);
+  const changeFilter = useCallback((c: Category) => {
+    setFilter(c);
+    invokeSerial("set_setting", { key: "lastFilter", value: c }).catch(() => {});
+  }, []);
 
   const loadBooks = useCallback(async () => {
     try {
@@ -75,6 +93,8 @@ export default function App() {
   ) : (
     <LibraryView
       books={books}
+      filter={filter}
+      onFilterChange={changeFilter}
       onBookChanged={loadBooks}
       onOpenBook={(b) => { setInitialChapter(null); setOpenBook(b); rememberLastRead(b); }}
       onOpenAt={(b, ch) => { setInitialChapter(ch); setOpenBook(b); rememberLastRead(b); }}

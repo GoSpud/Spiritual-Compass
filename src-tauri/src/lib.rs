@@ -30,15 +30,23 @@ pub fn run() {
             let handle = app.handle().clone();
             std::thread::spawn(move || {
                 let state = handle.state::<AppState>();
-                // Even if seeding panics, clear the flag and send the event so the
+                // Even if setup panics, clear the flag and send the event so the
                 // window never stays on the "setting up" screen.
+                //
+                // Search readiness is part of setup: chapter text is stored for
+                // any book that has none and the full-text index is built once.
+                // Doing it here keeps that cost off the first keystroke — search
+                // would otherwise stall while it indexed the whole library.
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    commands::seed_library_if_empty(&state.db, &state.data_dir)
+                    commands::seed_library_if_empty(&state.db, &state.data_dir)?;
+                    let conn = state.db.lock();
+                    commands::ensure_search_index(&conn)
                 }));
                 match result {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(e)) => eprintln!("could not seed embedded library: {}", e),
-                    Err(_) => eprintln!("seeding the embedded library panicked"),
+                    // Search index verified: searches can skip the check.
+                    Ok(Ok(_)) => state.search_index_ready.store(true, std::sync::atomic::Ordering::SeqCst),
+                    Ok(Err(e)) => eprintln!("could not finish first-launch setup: {}", e),
+                    Err(_) => eprintln!("first-launch setup panicked"),
                 }
                 state.seeding.store(false, std::sync::atomic::Ordering::SeqCst);
                 let _ = handle.emit("library-ready", ());
@@ -55,6 +63,7 @@ pub fn run() {
             commands::import_epubs,
             commands::get_chapters,
             commands::get_bible_toc,
+            commands::get_bible_chapter_verses,
             commands::get_chapter_html,
             commands::save_progress,
             commands::get_progress,
@@ -62,6 +71,7 @@ pub fn run() {
             commands::list_bookmarks,
             commands::delete_bookmark,
             commands::add_highlight,
+            commands::set_highlight_color,
             commands::list_highlights,
             commands::delete_highlight,
             commands::add_note,

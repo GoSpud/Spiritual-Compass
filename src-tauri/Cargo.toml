@@ -19,7 +19,6 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 base64 = "0.22"
 regex = "1"
-fastrand = "2"
 ammonia = "4"
 tauri = { version = "2", features = ["protocol-asset"] }
 tauri-plugin-dialog = "2"

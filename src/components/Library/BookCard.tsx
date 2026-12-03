@@ -27,8 +27,15 @@ export function BookCard({ book, onOpen, onDeleted, isFocused, onFocus }: { book
   }, [menuOpen]);
 
   async function changeCategory(cat: Category) {
-    await invoke("update_book_category", { id: book.id, category: cat });
     setMenuOpen(false);
+    try {
+      await invoke("update_book_category", { id: book.id, category: cat });
+      // The book just left (or arrived on) this shelf, so the list has to be
+      // re-read — otherwise it keeps showing under its old category.
+      onDeleted?.();
+    } catch (e) {
+      console.error("could not change category", e);
+    }
   }
 
   async function remove() {

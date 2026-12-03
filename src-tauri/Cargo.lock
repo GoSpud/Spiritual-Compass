@@ -3395,7 +3395,6 @@ version = "0.1.0"
 dependencies = [
  "ammonia",
  "base64 0.22.1",
- "fastrand",
  "regex",
  "rusqlite",
  "serde",

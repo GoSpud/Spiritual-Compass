@@ -63,6 +63,11 @@ impl Db {
                 scroll_offset REAL NOT NULL DEFAULT 0.0,
                 text TEXT NOT NULL DEFAULT '',
                 verse_number INTEGER,
+                color TEXT NOT NULL DEFAULT 'yellow',
+                -- Which repeat of this text on the page the reader selected
+                -- (0 = first), so a repeated sentence is only marked where it
+                -- was actually highlighted. NULL for highlights saved earlier.
+                ordinal INTEGER,
                 created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
 
@@ -106,6 +111,62 @@ impl Db {
             DELETE FROM notes WHERE book_id NOT IN (SELECT id FROM books);
             DELETE FROM book_chapters WHERE book_id NOT IN (SELECT id FROM books);",
         )?;
+        Self::create_search_index(conn)?;
+        Self::add_missing_columns(conn)?;
+        Ok(())
+    }
+
+    /// Highlights gained a colour (the marker palette) and a repeat index (which
+    /// copy of a repeated passage was marked). `CREATE TABLE IF NOT EXISTS` never
+    /// changes an existing table, so an older library is altered in place: old
+    /// highlights default to yellow and mark their first occurrence.
+    fn add_missing_columns(conn: &Connection) -> Result<()> {
+        let has_column = |table: &str, column: &str| -> bool {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name = ?)",
+                (table, column),
+                |r| r.get(0),
+            )
+            .unwrap_or(false)
+        };
+        if !has_column("highlights", "color") {
+            conn.execute_batch(
+                "ALTER TABLE highlights ADD COLUMN color TEXT NOT NULL DEFAULT 'yellow';",
+            )?;
+        }
+        if !has_column("highlights", "ordinal") {
+            conn.execute_batch("ALTER TABLE highlights ADD COLUMN ordinal INTEGER;")?;
+        }
+        Ok(())
+    }
+
+    /// The full-text index over `book_chapters.text`, plus triggers that keep it
+    /// in step with the chapter table so imports and deletes stay searchable.
+    fn create_search_index(conn: &Connection) -> Result<()> {
+        let ddl = "
+            CREATE VIRTUAL TABLE IF NOT EXISTS book_chapters_fts USING fts5(
+                text,
+                content='book_chapters',
+                content_rowid='id',
+                tokenize='porter unicode61 remove_diacritics 2'
+            );
+
+            CREATE TRIGGER IF NOT EXISTS book_chapters_fts_ai AFTER INSERT ON book_chapters BEGIN
+                INSERT INTO book_chapters_fts(rowid, text) VALUES (new.id, new.text);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS book_chapters_fts_ad AFTER DELETE ON book_chapters BEGIN
+                INSERT INTO book_chapters_fts(book_chapters_fts, rowid, text) VALUES('delete', old.id, old.text);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS book_chapters_fts_au AFTER UPDATE ON book_chapters BEGIN
+                INSERT INTO book_chapters_fts(book_chapters_fts, rowid, text) VALUES('delete', old.id, old.text);
+                INSERT INTO book_chapters_fts(rowid, text) VALUES (new.id, new.text);
+            END;";
+        if let Err(e) = conn.execute_batch(ddl) {
+            // Search still works (plain scan), so a missing index is not fatal.
+            eprintln!("full-text search index unavailable, falling back to slow search: {}", e);
+        }
         Ok(())
     }
 }

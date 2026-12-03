@@ -1,7 +1,7 @@
 //! Tauri commands: books, import, reader, progress, bookmarks, settings.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use rusqlite::{OptionalExtension, TransactionBehavior};
@@ -24,6 +24,9 @@ pub struct AppState {
     pub chapters: Mutex<HashMap<i64, Arc<Vec<epub_parser::Chapter>>>>,
     /// True until the background first-launch seeding check has finished.
     pub seeding: std::sync::atomic::AtomicBool,
+    /// True once the search index has been checked to cover every book, so the
+    /// check does not repeat on every keystroke.
+    pub search_index_ready: std::sync::atomic::AtomicBool,
 }
 
 impl AppState {
@@ -34,6 +37,7 @@ impl AppState {
             bibles: Mutex::default(),
             chapters: Mutex::default(),
             seeding: std::sync::atomic::AtomicBool::new(true),
+            search_index_ready: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -51,6 +55,19 @@ fn relock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 const CATEGORIES: [&str; 4] = ["EGW Library", "Devotionals", "Biographies", "Bibles"];
+
+/// Marker colours a highlight may use. Whitelisted because the value ends up in
+/// a CSS declaration in the webview — an arbitrary string from the DB could
+/// otherwise smuggle styling into the page. Must match `HL_COLORS` in src/types.ts.
+const HL_COLORS: [&str; 6] = ["yellow", "green", "blue", "pink", "orange", "purple"];
+
+/// A colour name we will actually render; anything else becomes the default.
+fn safe_color(c: Option<String>) -> String {
+    match c {
+        Some(c) if HL_COLORS.contains(&c.as_str()) => c,
+        _ => "yellow".to_string(),
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Wire types
@@ -100,6 +117,13 @@ pub struct TocChapter {
     pub verse_count: usize,
 }
 
+/// One verse entry for the Bible chapter navigator sidebar.
+#[derive(Serialize)]
+pub struct TocVerse {
+    pub number: u32,
+    pub text: String,
+}
+
 #[derive(Serialize)]
 pub struct ProgressRow {
     pub book_id: i64,
@@ -126,6 +150,11 @@ pub struct HighlightRow {
     pub scroll_offset: f64,
     pub text: String,
     pub verse_number: Option<i32>,
+    /// One of `HL_COLORS`; drives the marker colour in the reader.
+    pub color: String,
+    /// Which repeat of this text on the page was selected (0 = first). `None`
+    /// for highlights saved before this existed, which mark every repeat.
+    pub ordinal: Option<i64>,
     pub created_at: String,
 }
 
@@ -320,6 +349,10 @@ pub async fn update_book_category(state: State<'_, AppState>, id: i64, category:
     // search re-indexes the book lazily under its new category.
     conn.execute("DELETE FROM book_chapters WHERE book_id = ?", [id]).map_err(db_err)?;
     drop(conn);
+    // The rows we just deleted must come back, so let the next search re-check
+    // the library (it indexes any book with no chapter rows). Without this the
+    // flag stays set from startup and the book is unsearchable until restart.
+    state.search_index_ready.store(false, std::sync::atomic::Ordering::SeqCst);
     state.forget_book(id);
     Ok(())
 }
@@ -573,76 +606,242 @@ pub struct SearchHit {
     pub snippet: String,
 }
 
+/// Make the library searchable: store the chapter text of any book that has
+/// none, then make sure the full-text index over that text has been built.
+pub fn ensure_search_index(conn: &rusqlite::Connection) -> Result<(), String> {
+    let missing: Vec<(i64, String, String)> = {
+        let mut stmt = conn
+            .prepare("SELECT id, category, file_path FROM books WHERE id NOT IN (SELECT DISTINCT book_id FROM book_chapters)")
+            .map_err(db_err)?;
+        let rows = stmt.query_map((), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(db_err)?;
+        rows.filter_map(|r| r.ok()).collect()
+    };
+    if !missing.is_empty() {
+        let started = std::time::Instant::now();
+        for (id, category, file_path) in &missing {
+            index_book_for_search(conn, &PathBuf::from(file_path), category, *id);
+        }
+        eprintln!("indexed the chapter text of {} books in {:?}", missing.len(), started.elapsed());
+    }
+    build_fts_if_stale(conn)
+}
+
+/// Bump when the FTS schema or tokenizer changes so every library re-indexes.
+const FTS_VERSION_KEY: &str = "search_fts_version";
+const FTS_VERSION: &str = "1";
+
+/// Build the full-text index once per `FTS_VERSION`, then leave it to the
+/// triggers on `book_chapters` (imports, deletes and edits all keep it in step).
+///
+/// Row counting cannot tell whether this index was ever built: `book_chapters_fts`
+/// is an external-content table, so `count(*)` reads `book_chapters` and always
+/// agrees with it - an index that was created but never populated looks perfect
+/// and searches come back empty. `integrity-check` doesn't spot it either.
+/// So the marker below is what records "this library has been indexed".
+fn build_fts_if_stale(conn: &rusqlite::Connection) -> Result<(), String> {
+    let built: Option<String> = conn
+        .query_row("SELECT value FROM settings WHERE key = ?1", [FTS_VERSION_KEY], |r| r.get(0))
+        .optional()
+        .map_err(db_err)?;
+    if built.as_deref() == Some(FTS_VERSION) { return Ok(()); }
+
+    let chapters: i64 = conn.query_row("SELECT count(*) FROM book_chapters", [], |r| r.get(0)).map_err(db_err)?;
+    let started = std::time::Instant::now();
+    conn.execute("INSERT INTO book_chapters_fts(book_chapters_fts) VALUES ('rebuild')", [])
+        .map_err(db_err)?;
+    // Record it only after the rebuild finishes: if the app is closed part-way,
+    // the next launch rebuilds instead of trusting a half-built index.
+    conn.execute(
+        "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+        (FTS_VERSION_KEY, FTS_VERSION),
+    ).map_err(db_err)?;
+    eprintln!("built the search index for {} chapters in {:?}", chapters, started.elapsed());
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn search_books(state: State<'_, AppState>, query: String) -> Result<Vec<SearchHit>, String> {
+    let needle = query.trim().to_string();
+    if needle.is_empty() { return Ok(Vec::new()); }
+    let conn = state.db.lock();
+    if !state.search_index_ready.load(std::sync::atomic::Ordering::SeqCst) {
+        match ensure_search_index(&conn) {
+            Ok(()) => state.search_index_ready.store(true, std::sync::atomic::Ordering::SeqCst),
+            Err(e) => eprintln!("could not verify the search index: {}", e),
+        }
+    }
+    search_library(&conn, &needle)
+}
+
+/// The alphanumeric words of the query, in order. Used to build the full-text
+/// query; punctuation is simply a separator, so "Steps to Christ" becomes three
+/// terms. Case is left alone - the index tokenizer folds it.
+fn query_tokens(q: &str) -> Vec<String> {
+    q.split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Cap on how many books' passages a single search reports. Title and author
+/// matches are listed separately and always shown, so this only bounds the
+/// (potentially thousands of) full-text hits.
+const MAX_TEXT_HITS: usize = 50;
+/// Sentinels FTS5 puts around each matched word; swapped for <mark> tags after
+/// the snippet is HTML-escaped. Chosen because they never occur in book text.
+const MARK_ON: &str = "\u{1}";
+const MARK_OFF: &str = "\u{2}";
+
+/// Passages matching the query, best first, at most one per book.
+///
+/// Two queries: the words as an exact phrase, then each word as a prefix. The
+/// phrase is tried first so "Steps to Christ" surfaces that book's opening
+/// passages before books that merely mention all three words apart. If the
+/// index is missing or the query syntax is rejected, fall back to a LIKE scan.
+/// Books in `exclude` are skipped - they are already in the results as a title
+/// or author match, and listing the same book twice reads as a glitch.
+fn fts_text_hits(conn: &rusqlite::Connection, tokens: &[String], cap: usize, exclude: &HashSet<i64>) -> Result<Vec<SearchHit>, String> {
+    let mut expressions = Vec::new();
+    if tokens.len() > 1 { expressions.push(format!("\"{}\"", tokens.join(" "))); }
+    expressions.push(tokens.iter().map(|t| format!("\"{}\"*", t)).collect::<Vec<_>>().join(" AND "));
+    let mut hits: Vec<SearchHit> = Vec::new();
+    let mut seen: HashSet<i64> = HashSet::new();
+    for expr in expressions {
+        if hits.len() >= cap { break; }
+        // The snippet has to be built in the same query as the match: FTS5 only
+        // knows where the match was while the MATCH is being evaluated, so a
+        // second query that asks for snippets by row id returns unmarked text.
+        // Snippets are also the expensive part (each one re-reads and re-tokenizes
+        // a whole chapter), so the row limit is deliberately modest - the extra
+        // rows would mostly be further chapters of books we already have.
+        let mut stmt = match conn.prepare(
+            "SELECT c.book_id, c.chapter_index, b.title, b.author, b.category,
+                    snippet(book_chapters_fts, -1, ?1, ?2, '…', 12)
+             FROM book_chapters_fts
+             JOIN book_chapters c ON c.id = book_chapters_fts.rowid
+             JOIN books b ON b.id = c.book_id
+             WHERE book_chapters_fts MATCH ?3
+             ORDER BY bm25(book_chapters_fts)
+             LIMIT ?4",
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("full-text index unavailable ({}); using a plain scan", e);
+                return text_hits_like(conn, &tokens.join(" "), cap, exclude);
+            }
+        };
+        let rows = match stmt.query_map(
+            rusqlite::params![MARK_ON, MARK_OFF, expr, (cap * 3) as i64],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i32>(1)?, r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?)),
+        ) {
+            Ok(it) => it,
+            Err(e) => {
+                eprintln!("full-text query failed ({}); using a plain scan", e);
+                return text_hits_like(conn, &tokens.join(" "), cap, exclude);
+            }
+        };
+        for row in rows {
+            let (book_id, chapter_index, title, author, category, snippet) = match row {
+                Ok(v) => v,
+                Err(e) => { eprintln!("search row failed: {}", e); continue; }
+            };
+            if exclude.contains(&book_id) || !seen.insert(book_id) { continue; }
+            hits.push(SearchHit {
+                book_id, title, author, category,
+                snippet: mark_snippet(&snippet),
+                chapter_index,
+                match_type: "text".into(),
+            });
+            if hits.len() >= cap { break; }
+        }
+    }
+    Ok(hits)
+}
+
+/// Turn an FTS5 snippet into HTML: escape the text, then turn the sentinels into
+/// <mark> tags so only the matched words are highlighted.
+fn mark_snippet(raw: &str) -> String {
+    escape_html(raw).replace(MARK_ON, "<mark>").replace(MARK_OFF, "</mark>")
+}
+
+/// The old search: scan chapter text with LIKE. Only used when the full-text
+/// index is unavailable, so it is capped by rows rather than by relevance.
+fn text_hits_like(conn: &rusqlite::Connection, needle: &str, cap: usize, exclude: &HashSet<i64>) -> Result<Vec<SearchHit>, String> {
+    let pattern = format!("%{}%", needle.replace('\x5c', "\x5c\x5c").replace('%', "\x5c%").replace('_', "\x5c_"));
+    let mut stmt = conn
+        .prepare(
+            "SELECT c.book_id, c.chapter_index, c.text, b.title, b.author, b.category
+             FROM book_chapters c JOIN books b ON b.id = c.book_id
+             WHERE c.text LIKE ? ESCAPE '\x5c'
+             ORDER BY c.book_id, c.chapter_index
+             LIMIT 500",
+        )
+        .map_err(db_err)?;
+    let rows = stmt.query_map([pattern], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, i32>(1)?, r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?))
+    }).map_err(db_err)?;
+    let mut hits: Vec<SearchHit> = Vec::new();
+    let mut seen: HashSet<i64> = HashSet::new();
+    for row in rows {
+        let (book_id, chapter_index, text, title, author, category) = row.map_err(db_err)?;
+        if exclude.contains(&book_id) || !seen.insert(book_id) { continue; }
+        if let Some(snippet) = snippet_around(&text, needle) {
+            hits.push(SearchHit {
+                book_id, chapter_index, title, author, category, snippet,
+                match_type: "text".into(),
+            });
+            if hits.len() >= cap { break; }
+        }
+    }
+    Ok(hits)
+}
+
+/// Titles, authors, then matching passages - in that order, because someone
+/// searching their library starts by looking for a book. Split out from the
+/// `search_books` command so it can be tested without a Tauri runtime.
+fn search_library(conn: &rusqlite::Connection, query: &str) -> Result<Vec<SearchHit>, String> {
     let needle = query.trim();
     if needle.is_empty() { return Ok(Vec::new()); }
 
-    let conn = state.db.lock();
-
-    // All books — file_path lets us lazily index books imported before search existed.
-    let mut stmt = conn.prepare("SELECT id, title, author, category, file_path FROM books").map_err(db_err)?;
-    let row_iter = stmt.query_map((), |r| {
-        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-    }).map_err(db_err)?;
-    let mut books: Vec<(i64, String, String, String, String)> = Vec::new();
-    for row in row_iter {
-        books.push(row.map_err(db_err)?);
-    }
-
-    // Chapter index grouped by book.
-    let mut stmt2 = conn.prepare("SELECT book_id, chapter_index, text FROM book_chapters ORDER BY book_id, chapter_index").map_err(db_err)?;
-    let crow_iter = stmt2.query_map((), |r| {
-        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-    }).map_err(db_err)?;
-    drop(stmt);
-    let mut chapters_by_book: std::collections::HashMap<i64, Vec<(i32, String)>> = std::collections::HashMap::new();
-    for row in crow_iter {
-        let (bid, ci, text) = row.map_err(db_err)?;
-        chapters_by_book.entry(bid).or_default().push((ci, text));
-    }
-
-    // Lazily index any book imported before full-text search existed.
-    for (id, _t, _a, category, file_path) in &books {
-        if !chapters_by_book.contains_key(id) {
-            let path_buf = PathBuf::from(file_path);
-            index_book_for_search(&*conn, &path_buf, category, *id);
-            // Re-read the freshly-indexed rows so this search can use them.
-            let mut s = conn.prepare("SELECT chapter_index, text FROM book_chapters WHERE book_id = ? ORDER BY chapter_index").map_err(db_err)?;
-            let it = s.query_map([*id], |r| Ok((r.get(0)?, r.get(1)?))).map_err(db_err)?;
-            let mut texts: Vec<(i32, String)> = Vec::new();
-            for row in it { texts.push(row.map_err(db_err)?); }
-            chapters_by_book.insert(*id, texts);
-        }
-    }
-
     let mut hits: Vec<SearchHit> = Vec::new();
-    for (id, title, author, category, _fp) in &books {
-        if let Some(snippet) = highlight_first(title, needle) {
+    {
+        let mut stmt = conn
+            .prepare("SELECT id, title, author, category FROM books")
+            .map_err(db_err)?;
+        let books: Vec<(i64, String, String, String)> = stmt
+            .query_map((), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .map_err(db_err)?
+            .filter_map(|r| r.ok())
+            .collect();
+        for (book_id, title, author, category) in books {
+            // One hit per book: by title if the title matches, otherwise author.
+            let (match_type, snippet) = match (highlight_first(&title, needle), highlight_first(&author, needle)) {
+                (Some(s), _) => ("title", s),
+                (None, Some(s)) => ("author", s),
+                (None, None) => continue,
+            };
             hits.push(SearchHit {
-                book_id: *id, match_type: "title".into(), chapter_index: 0,
-                snippet, title: title.clone(), author: author.clone(), category: category.clone(),
+                book_id, title, author, category, snippet,
+                match_type: match_type.into(),
+                chapter_index: 0,
             });
-        } else if let Some(snippet) = highlight_first(author, needle) {
-            hits.push(SearchHit {
-                book_id: *id, match_type: "author".into(), chapter_index: 0,
-                snippet, title: title.clone(), author: author.clone(), category: category.clone(),
-            });
-        }
-        // Full-text: first matching chapter surfaces the book.
-        if let Some(chs) = chapters_by_book.get(id) {
-            for (ci, text) in chs {
-                if let Some(snippet) = snippet_around(text, needle) {
-                    hits.push(SearchHit {
-                        book_id: *id, match_type: "text".into(), chapter_index: *ci,
-                        snippet, title: title.clone(), author: author.clone(), category: category.clone(),
-                    });
-                    break;
-                }
-            }
         }
     }
+    // Alphabetical, matching how the shelves are ordered.
+    hits.sort_by(|a, b| natural_cmp(&a.title, &b.title));
 
+    // A book already listed by title or author is not listed again for a passage.
+    let listed: HashSet<i64> = hits.iter().map(|h| h.book_id).collect();
+
+    let tokens = query_tokens(needle);
+    if !tokens.is_empty() {
+        match fts_text_hits(conn, &tokens, MAX_TEXT_HITS, &listed) {
+            Ok(mut text_hits) => hits.append(&mut text_hits),
+            Err(e) => eprintln!("full-text search failed: {}", e),
+        }
+    }
     Ok(hits)
 }
 
@@ -720,7 +919,8 @@ fn snippet_around(text: &str, needle: &str) -> Option<String> {
     Some(out)
 }
 
-/// A random verse from a random Bible in the library, picked fresh on every call.
+/// A verse chosen by the calendar day, so the card shows the same verse all day
+/// (and a new one tomorrow) instead of changing on every visit.
 /// `None` when there is no Bible or its file cannot be parsed.
 #[tauri::command]
 pub async fn daily_verse(state: State<'_, AppState>) -> Result<Option<DailyVerse>, String> {
@@ -734,8 +934,15 @@ pub async fn daily_verse(state: State<'_, AppState>) -> Result<Option<DailyVerse
         return Ok(None);
     }
 
-    // Pick a random Bible book.
-    let offset = fastrand::u64(0..count as u64) as usize;
+    // One derived number per day drives every choice below, which is what makes
+    // the pick stable within a day without storing anything.
+    let day = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() / 86_400)
+        .unwrap_or(0);
+
+    // Pick a Bible for today.
+    let offset = (mix(day) % count as u64) as usize;
     let row: Result<(i64, String, String), _> = conn.query_row(
         "SELECT id, file_path, title FROM books WHERE category = 'Bibles' LIMIT 1 OFFSET ?",
         [offset],
@@ -753,34 +960,48 @@ pub async fn daily_verse(state: State<'_, AppState>) -> Result<Option<DailyVerse
         return Ok(None);
     }
 
-    // Flatten every verse into candidates with the FLAT reader index,
-    // matching get_chapters / get_bible_toc.
-    let mut candidates: Vec<(usize, String, u32, u32, String)> = Vec::new();
+    // Count the verses first rather than building a candidate list: a whole
+    // canon is ~31k verses, and cloning every one of them to read a single one
+    // back was the expensive part of opening the library.
+    let total: usize = books.iter().map(|b| b.chapters.iter().map(|c| c.verses.len()).sum::<usize>()).sum();
+    if total == 0 {
+        return Ok(None);
+    }
+    let wanted = (mix(day ^ 0x2545_f491_4f6c_dd1d) % total as u64) as usize;
+
+    // Walk to that verse, using the FLAT reader index that get_chapters /
+    // get_bible_toc navigate by, and copy only the verse we land on.
+    let mut seen = 0usize;
     let mut flat_index = 0usize;
     for b in books.iter() {
         for ch in &b.chapters {
             for v in &ch.verses {
-                candidates.push((flat_index, b.name.clone(), ch.chapter_no, v.number, v.text.clone()));
+                if seen == wanted {
+                    return Ok(Some(DailyVerse {
+                        book_id,
+                        book_title,
+                        book_name: b.name.clone(),
+                        chapter_index: flat_index,
+                        chapter_no: ch.chapter_no,
+                        verse_number: v.number,
+                        text: v.text.clone(),
+                    }));
+                }
+                seen += 1;
             }
             flat_index += 1;
         }
     }
-    if candidates.is_empty() {
-        return Ok(None);
-    }
+    Ok(None)
+}
 
-    // Random pick each time the daily verse is requested.
-    let idx = fastrand::usize((0)..candidates.len());
-    let (flat_idx, book_name, chapter_no, verse_number, text) = &candidates[idx];
-    Ok(Some(DailyVerse {
-        book_id,
-        book_title,
-        book_name: book_name.clone(),
-        chapter_index: *flat_idx,
-        chapter_no: *chapter_no,
-        verse_number: *verse_number,
-        text: text.clone(),
-    }))
+/// A small bijective hash (splitmix64), so consecutive days land on scattered
+/// verses instead of wandering through the canon one book at a time.
+fn mix(x: u64) -> u64 {
+    let mut z = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
 }
 
 // ---------------------------------------------------------------------------
@@ -841,6 +1062,39 @@ pub async fn get_bible_toc(state: State<'_, AppState>, book_id: i64) -> Result<V
         out.push(TocBook { no: b.no, name: b.name.clone(), chapters });
     }
     Ok(out)
+}
+
+/// Verse list for a single Bible chapter, used by the sidebar navigator.
+#[tauri::command]
+pub async fn get_bible_chapter_verses(
+    state: State<'_, AppState>,
+    book_id: i64,
+    chapter_index: usize,
+) -> Result<Vec<TocVerse>, String> {
+    let conn = state.db.lock();
+    let (file_path, category): (String, String) = conn
+        .query_row("SELECT file_path, category FROM books WHERE id = ?", [book_id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .map_err(|_| "book not found".to_string())?;
+    drop(conn);
+
+    if category != "Bibles" { return Ok(Vec::new()); }
+
+    let Some(books) = bible_model(&state, book_id, &file_path) else { return Ok(Vec::new()); };
+    let mut idx = 0usize;
+    for b in books.iter() {
+        for ch in &b.chapters {
+            if idx == chapter_index {
+                return Ok(ch.verses.iter().map(|v| TocVerse {
+                    number: v.number,
+                    text: v.text.clone(),
+                }).collect());
+            }
+            idx += 1;
+        }
+    }
+    Err("chapter index out of range".into())
 }
 
 #[tauri::command]
@@ -1023,6 +1277,10 @@ pub async fn delete_bookmark(state: State<'_, AppState>, id: i64) -> Result<(), 
 // Highlights & notes
 // ---------------------------------------------------------------------------
 
+/// Column list shared by every highlights SELECT, so adding one (like `color`)
+/// cannot leave a query and `map_highlight_row` disagreeing.
+const HIGHLIGHT_COLS: &str = "id, book_id, chapter_index, scroll_offset, text, verse_number, color, ordinal, created_at";
+
 fn map_highlight_row(r: &rusqlite::Row) -> rusqlite::Result<HighlightRow> {
     Ok(HighlightRow {
         id: r.get(0)?,
@@ -1031,7 +1289,9 @@ fn map_highlight_row(r: &rusqlite::Row) -> rusqlite::Result<HighlightRow> {
         scroll_offset: r.get(3)?,
         text: r.get(4)?,
         verse_number: r.get(5)?,
-        created_at: r.get(6)?,
+        color: r.get(6)?,
+        ordinal: r.get(7)?,
+        created_at: r.get(8)?,
     })
 }
 
@@ -1048,20 +1308,31 @@ fn map_note_row(r: &rusqlite::Row) -> rusqlite::Result<NoteRow> {
 }
 
 #[tauri::command]
-pub async fn add_highlight(state: State<'_, AppState>, book_id: i64, chapter_index: i32, scroll_offset: f64, text: String, verse_number: Option<i32>) -> Result<HighlightRow, String> {
+pub async fn add_highlight(state: State<'_, AppState>, book_id: i64, chapter_index: i32, scroll_offset: f64, text: String, verse_number: Option<i32>, color: Option<String>, ordinal: Option<i64>) -> Result<HighlightRow, String> {
+    let color = safe_color(color);
     let conn = state.db.lock();
     conn.execute(
-        "INSERT INTO highlights (book_id, chapter_index, scroll_offset, text, verse_number) VALUES (?, ?, ?, ?, ?)",
-        (book_id, chapter_index, scroll_offset, text, verse_number),
+        "INSERT INTO highlights (book_id, chapter_index, scroll_offset, text, verse_number, color, ordinal) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (book_id, chapter_index, scroll_offset, text, verse_number, color, ordinal),
     ).map_err(db_err)?;
     let id = conn.last_insert_rowid();
-    Ok(conn.query_row("SELECT id, book_id, chapter_index, scroll_offset, text, verse_number, created_at FROM highlights WHERE id = ?", [id], map_highlight_row).map_err(|e| e.to_string())?)
+    Ok(conn.query_row(&format!("SELECT {} FROM highlights WHERE id = ?", HIGHLIGHT_COLS), [id], map_highlight_row).map_err(|e| e.to_string())?)
+}
+
+/// Recolour an existing highlight — the marker palette in the notes drawer.
+#[tauri::command]
+pub async fn set_highlight_color(state: State<'_, AppState>, id: i64, color: String) -> Result<HighlightRow, String> {
+    let color = safe_color(Some(color));
+    let conn = state.db.lock();
+    let n = conn.execute("UPDATE highlights SET color = ? WHERE id = ?", (&color, id)).map_err(db_err)?;
+    if n == 0 { return Err("highlight not found".into()); }
+    Ok(conn.query_row(&format!("SELECT {} FROM highlights WHERE id = ?", HIGHLIGHT_COLS), [id], map_highlight_row).map_err(|e| e.to_string())?)
 }
 
 #[tauri::command]
 pub async fn list_highlights(state: State<'_, AppState>, book_id: i64) -> Result<Vec<HighlightRow>, String> {
     let conn = state.db.lock();
-    let mut stmt = conn.prepare("SELECT id, book_id, chapter_index, scroll_offset, text, verse_number, created_at FROM highlights WHERE book_id = ? ORDER BY created_at DESC").map_err(db_err)?;
+    let mut stmt = conn.prepare(&format!("SELECT {} FROM highlights WHERE book_id = ? ORDER BY created_at DESC", HIGHLIGHT_COLS)).map_err(db_err)?;
     let rows = stmt.query_map([book_id], map_highlight_row).map_err(db_err)?;
     let mut out = Vec::new();
     for r in rows { out.push(r.map_err(db_err)?); }
@@ -1217,6 +1488,93 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// Regression for the reported bug: searching the library looked like it did
+    /// nothing because every keystroke re-read every chapter of every book and
+    /// scanned the text in Rust (5-6 s per keystroke, each one queued behind the
+    /// database lock). Search now answers from SQLite's FTS5 index. These tests
+    /// cover the index build and the shape of the results.
+    #[test]
+    fn library_search_covers_titles_authors_and_passages() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::Db::migrate(&conn).unwrap();
+        let add_book = |id: i64, title: &str, author: &str, category: &str| {
+            conn.execute(
+                "INSERT INTO books (id, title, author, category, file_path) VALUES (?, ?, ?, ?, ?)",
+                (id, title, author, category, format!("books/{}.epub", id)),
+            ).unwrap();
+        };
+        let add_chapter = |book_id: i64, index: i32, text: &str| {
+            conn.execute(
+                "INSERT INTO book_chapters (book_id, chapter_index, text) VALUES (?, ?, ?)",
+                (book_id, index, text),
+            ).unwrap();
+        };
+        add_book(1, "Steps to Christ", "Ellen G. White", "Devotionals");
+        add_book(2, "Testimonies for the Church", "Ellen G. White", "EGW Library");
+        add_chapter(1, 0, "If we would know the preparation of the heart, we must yield to the Holy Spirit.");
+        add_chapter(1, 1, "Christ is our righteousness, and this is our pledge of acceptance.");
+        add_chapter(2, 0, "The church must be prepared for the great day.");
+        ensure_search_index(&conn).unwrap();
+
+        // A phrase that only exists inside chapter text still finds the book,
+        // and the phrase itself is marked for the UI to highlight.
+        let hits = search_library(&conn, "preparation of the heart").unwrap();
+        assert_eq!(hits.len(), 1, "passages: {:?}", describe(&hits));
+        assert_eq!((hits[0].book_id, hits[0].match_type.as_str(), hits[0].chapter_index), (1, "text", 0));
+        assert!(hits[0].snippet.contains("<mark>preparation of the heart</mark>"), "snippet: {}", hits[0].snippet);
+
+        // Words spread across a chapter match too - prefix AND, not just phrases.
+        let hits = search_library(&conn, "pledge acceptance").unwrap();
+        assert_eq!(hits.len(), 1, "AND query: {:?}", describe(&hits));
+        assert_eq!((hits[0].book_id, hits[0].chapter_index), (1, 1));
+
+        // Typing half a word still works: "prepar" matches both "preparation"
+        // and "prepared". Order is by relevance, so compare the set of titles.
+        let prefix_hits = search_library(&conn, "prepar").unwrap();
+        let mut titles: Vec<&str> = prefix_hits.iter().map(|h| h.title.as_str()).collect();
+        titles.sort_unstable();
+        assert_eq!(titles, vec!["Steps to Christ", "Testimonies for the Church"], "prefix query");
+        assert!(prefix_hits.iter().all(|h| h.match_type == "text"), "prefix query: {:?}", describe(&prefix_hits));
+
+        // Titles and authors come first, alphabetical, one row per book.
+        let hits = search_library(&conn, "white").unwrap();
+        assert_eq!(describe(&hits), vec![("Steps to Christ", "author"), ("Testimonies for the Church", "author")]);
+
+        // A book matched by title isn't repeated as a passage hit.
+        let hits = search_library(&conn, "Steps to Christ").unwrap();
+        assert_eq!(describe(&hits), vec![("Steps to Christ", "title")]);
+
+        // A library whose index was never built still becomes searchable. The
+        // row counts of an external-content table always match the chapters
+        // table, so nothing but the recorded version exposes this state - which
+        // is exactly the case a library upgraded from an older build is in.
+        conn.execute_batch(
+            "DROP TRIGGER book_chapters_fts_ai;
+             DROP TRIGGER book_chapters_fts_ad;
+             DROP TRIGGER book_chapters_fts_au;
+             DROP TABLE book_chapters_fts;",
+        ).unwrap();
+        conn.execute("DELETE FROM settings WHERE key = 'search_fts_version'", []).unwrap();
+        crate::db::Db::migrate(&conn).unwrap(); // recreates the empty index, as an upgraded app does
+        assert!(search_library(&conn, "righteousness").unwrap().is_empty(), "index should read as empty");
+        ensure_search_index(&conn).unwrap();
+        assert_eq!(describe(&search_library(&conn, "righteousness").unwrap()), vec![("Steps to Christ", "text")]);
+
+        // The full-text index also keeps working after a delete (the triggers).
+        conn.execute("DELETE FROM book_chapters WHERE book_id = 1", []).unwrap();
+        ensure_search_index(&conn).unwrap();
+        let hits = search_library(&conn, "righteousness").unwrap();
+        assert!(hits.is_empty(), "deleted chapters still matched: {:?}", describe(&hits));
+
+        // And a query that matches nothing returns nothing quickly.
+        assert!(search_library(&conn, "zzzznotaword").unwrap().is_empty());
+    }
+
+    /// (title, match type) for each hit - readable failures in the asserts above.
+    fn describe(hits: &[SearchHit]) -> Vec<(&str, &str)> {
+        hits.iter().map(|h| (h.title.as_str(), h.match_type.as_str())).collect()
+    }
+
     /// Real-data regression: run the full normalization pipeline against every Bible
     /// EPUB in the user's library and assert canonical structure (66 books / 1189
     /// chapters, correct first/last book names). Skips gracefully if a file is absent.
@@ -1265,4 +1623,5 @@ mod tests {
             assert!(html.contains("Genesis 1"), "{}: rendered HTML missing title", name);
         }
     }
+
 }
