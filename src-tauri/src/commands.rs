@@ -250,6 +250,14 @@ pub fn library_seeding(state: State<'_, AppState>) -> Result<bool, String> {
     Ok(state.seeding.load(std::sync::atomic::Ordering::SeqCst))
 }
 
+/// Whether the full-text index already covers every book. False only while the
+/// background indexing of phase 2 runs, so the UI can say search is warming up
+/// instead of returning an empty result set that looks like "nothing found".
+#[tauri::command]
+pub fn search_ready(state: State<'_, AppState>) -> Result<bool, String> {
+    Ok(state.search_index_ready.load(std::sync::atomic::Ordering::SeqCst))
+}
+
 fn fetch_books(conn: &rusqlite::Connection) -> Result<Vec<BookWithProgress>, String> {
     let mut stmt = conn.prepare(
         "SELECT b.id, b.title, b.author, b.category, b.file_path, b.cover_path, b.added_at,
@@ -409,7 +417,8 @@ pub fn import_book(conn: &rusqlite::Connection, data_dir: &Path, src_path: &str,
 
         // Index each chapter's plain text so the library can full-text search inside books.
         if index {
-            index_book_for_search(conn, &dest, cat, id);
+            // Reuse the spine we just parsed instead of opening the EPUB again.
+            index_book_for_search(conn, &dest, cat, id, Some(&parsed.chapters));
         }
         Ok(id)
     })();
@@ -456,8 +465,9 @@ pub async fn import_epubs(state: State<'_, AppState>, paths: Vec<String>, catego
 const SEEDED_KEY: &str = "library_seeded";
 
 /// On first launch seed the app with the full embedded library so a fresh copy of
-/// the exe already contains every book. Reuses `import_book` with indexing off to
-/// keep startup fast; returns the number of books seeded.
+/// the exe already contains every book. Reuses `import_book`, indexing each book
+/// as it lands so the EPUBs are opened once, not once per pass; returns the
+/// number of books seeded.
 ///
 /// The whole seed is one IMMEDIATE transaction that also records a "seeded" flag:
 /// if the app is closed part-way, nothing is committed and the next launch starts
@@ -484,6 +494,13 @@ pub fn seed_library_if_empty(db: &Db, data_dir: &Path) -> Result<usize, String> 
         return Ok(0);
     }
 
+    // Seeding writes ~100 MB of EPUB text and chapter rows in a single
+    // transaction. SQLite's crash-safe defaults fsync per commit and journal
+    // every page, which is most of first-launch time; relax them for the seed
+    // only (a part-way failure rolls back the transaction anyway) and restore
+    // them once it commits.
+    let _ = tx.execute_batch("PRAGMA synchronous=OFF; PRAGMA cache_size=-20000;");
+
     let tmp = std::env::temp_dir().join(format!("sc_seed_{}", std::process::id()));
     std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
 
@@ -497,7 +514,7 @@ pub fn seed_library_if_empty(db: &Db, data_dir: &Path) -> Result<usize, String> 
             // Materialize the embedded bytes to a temp file so import_book can parse + copy.
             let tmp_path = tmp.join(format!("book_{}.epub", i));
             std::fs::write(&tmp_path, bytes).map_err(|e| e.to_string())?;
-            let r = import_book(&tx, data_dir, &tmp_path.to_string_lossy(), category, false);
+            let r = import_book(&tx, data_dir, &tmp_path.to_string_lossy(), category, true);
             let _ = std::fs::remove_file(&tmp_path);
             let r = r.map_err(|e| format!("embedded book {}: {}", i, e))?;
             imported.push(r.id);
@@ -528,12 +545,25 @@ pub fn seed_library_if_empty(db: &Db, data_dir: &Path) -> Result<usize, String> 
         remove_copied(&imported);
         return Err(format!("seeding failed, will retry next launch: {}", e));
     }
+    // Back to crash-safe defaults for everything after the seed.
+    let conn = db.lock();
+    let _ = conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA cache_size=0;");
+    drop(conn);
     Ok(imported.len())
 }
 
 /// Store each chapter's plain text in `book_chapters` for full-text search.
 /// Takes an already-locked connection (callers hold the lock); must NOT re-lock or we deadlock.
-fn index_book_for_search(conn: &rusqlite::Connection, path: &Path, category: &str, book_id: i64) {
+/// `chapters` is the book's spine when the caller already parsed the EPUB (the
+/// import path does): re-parsing a 99 MB library just to learn the chapter list
+/// again is one of the slower parts of first-launch setup.
+fn index_book_for_search(conn: &rusqlite::Connection, path: &Path, category: &str, book_id: i64, chapters: Option<&[epub_parser::Chapter]>) {
+    // Look up the spine once so both fallback branches can use it.
+    let owned: Vec<epub_parser::Chapter>;
+    let spine = match chapters {
+        Some(c) => c,
+        None => { owned = parsed_chapters(path); &owned }
+    };
     // Bibles are indexed per real chapter so a search hit opens at the right place.
     let texts: Vec<String> = if category == "Bibles" {
         match build_bible_model(path.to_str().unwrap()) {
@@ -542,13 +572,13 @@ fn index_book_for_search(conn: &rusqlite::Connection, path: &Path, category: &st
                 for b in books.iter() { for ch in &b.chapters { t.push(bible::chapter_text(b, ch)); } }
                 t
             }
-            None => match epub_parser::all_chapter_texts(path.to_str().unwrap(), &parsed_chapters(path)) {
+            None => match epub_parser::all_chapter_texts(path.to_str().unwrap(), spine) {
                 Ok(t) => t,
                 Err(e) => { eprintln!("could not index chapters for search: {}", e); return; }
             },
         }
     } else {
-        match epub_parser::all_chapter_texts(path.to_str().unwrap(), &parsed_chapters(path)) {
+        match epub_parser::all_chapter_texts(path.to_str().unwrap(), spine) {
             Ok(t) => t,
             Err(e) => { eprintln!("could not index chapters for search: {}", e); return; }
         }
@@ -606,7 +636,7 @@ pub fn ensure_search_index(conn: &rusqlite::Connection) -> Result<(), String> {
     if !missing.is_empty() {
         let started = std::time::Instant::now();
         for (id, category, file_path) in &missing {
-            index_book_for_search(conn, &PathBuf::from(file_path), category, *id);
+            index_book_for_search(conn, &PathBuf::from(file_path), category, *id, None);
         }
         eprintln!("indexed the chapter text of {} books in {:?}", missing.len(), started.elapsed());
     }

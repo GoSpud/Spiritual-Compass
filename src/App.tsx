@@ -73,6 +73,22 @@ export default function App() {
     return () => { disposed = true; unlisten?.(); };
   }, [loadBooks]);
 
+  // The full-text index finishes after the books are on disk (phase 2 of first
+  // launch), so search can briefly return nothing while it catches up.
+  const [searchReady, setSearchReady] = useState(true);
+  useEffect(() => {
+    let disposed = false;
+    let off: (() => void) | undefined;
+    void (async () => {
+      const ready = await invoke<boolean>("search_ready").catch(() => true);
+      if (!disposed) setSearchReady(ready);
+      if (disposed) return;
+      const un = await listen("search-ready", () => setSearchReady(true));
+      if (disposed) un(); else off = un;
+    })();
+    return () => { disposed = true; off?.(); };
+  }, []);
+
   if (seeding === null) return null;
   if (seeding) {
     return (
@@ -98,6 +114,7 @@ export default function App() {
       onBookChanged={loadBooks}
       onOpenBook={(b) => { setInitialChapter(null); setOpenBook(b); rememberLastRead(b); }}
       onOpenAt={(b, ch) => { setInitialChapter(ch); setOpenBook(b); rememberLastRead(b); }}
+      searchReady={searchReady}
     />
   );
 }

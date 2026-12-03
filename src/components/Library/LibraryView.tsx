@@ -21,7 +21,7 @@ const FILTER_ICONS: Record<Filter, string> = {
 // Books per shelf row — each row is rendered as books standing on a plank.
 const PER_SHELF = 6;
 
-export function LibraryView({ books, filter, onFilterChange, onBookChanged, onOpenBook, onOpenAt }: {
+export function LibraryView({ books, filter, onFilterChange, onBookChanged, onOpenBook, onOpenAt, searchReady }: {
   books: BookWithProgress[];
   /** The visible category — owned by App so it survives a trip into the reader. */
   filter: Filter;
@@ -29,6 +29,8 @@ export function LibraryView({ books, filter, onFilterChange, onBookChanged, onOp
   onBookChanged: () => void;
   onOpenBook: (b: BookWithProgress) => void;
   onOpenAt?: (b: BookWithProgress, chapterIndex: number) => void;
+  /** False while the background full-text index is still being built. */
+  searchReady?: boolean;
 }) {
   const { theme, setTheme } = useTheme();
   const [search, setSearch] = useState("");
@@ -69,11 +71,12 @@ export function LibraryView({ books, filter, onFilterChange, onBookChanged, onOp
   }, []);
 
   // Imports and deletes change what search can return, so drop the cached
-  // results and re-run whatever is currently typed.
+  // results and re-run whatever is currently typed. The same applies when the
+  // background index finishes: results cached before it was ready are partial.
   useEffect(() => {
     searchCacheRef.current.clear();
     setSearchEpoch((n) => n + 1);
-  }, [books]);
+  }, [books, searchReady]);
 
   // Run full-text search as the user types (debounced). The delay only batches
   // keystrokes - a query itself answers in milliseconds off the full-text index.
@@ -266,7 +269,15 @@ export function LibraryView({ books, filter, onFilterChange, onBookChanged, onOp
             hits === null ? (
               <p className="text-sm py-10 text-center" style={{ color: "var(--text-muted)" }}>Searching…</p>
             ) : hits.length === 0 ? (
-              <EmptyState filter={filter} onImport={pickFiles} noResults={search.trim()} />
+              searchReady === false ? (
+                // On first launch the index is still being built in the background;
+                // an empty list here is not "nothing found", so say what is happening.
+                <p className="text-sm py-10 text-center" style={{ color: "var(--text-muted)" }}>
+                  Search is still getting ready — this only happens once, right after install.
+                </p>
+              ) : (
+                <EmptyState filter={filter} onImport={pickFiles} noResults={search.trim()} />
+              )
             ) : (
               <>
                 <SearchSummary hits={hits} query={search.trim()} />
