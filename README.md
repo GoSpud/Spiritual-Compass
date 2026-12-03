@@ -2,7 +2,7 @@
 
 A calm, focused e-book reader and library for Windows — built with **Rust + Tauri 2** on the backend and **React + TypeScript + Tailwind CSS v4** in the webview. Fully offline: no cloud, no telemetry.
 
-*v0.1.0 · Windows (Linux installers are produced by CI)*
+*v1.1.0 · Windows (Linux installers are produced by CI)*
 
 ## Features
 
