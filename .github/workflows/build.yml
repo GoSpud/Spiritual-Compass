@@ -22,6 +22,8 @@ jobs:
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Cache dependencies
         uses: actions/cache@v6
@@ -37,6 +39,12 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
         working-directory: .
+
+      - name: Lint Rust code
+        # Style/correctness linter: any warning fails the run, before the slow
+        # build starts, so lint problems surface in seconds instead of weeks.
+        run: cargo clippy --lib -- -D warnings
+        working-directory: src-tauri
 
       - name: Set app version from tag
         # A v* tag build stamps that version into the app and installers, so
@@ -96,6 +104,8 @@ jobs:
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Install system dependencies
         run: |
@@ -122,6 +132,12 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
         working-directory: .
+
+      - name: Lint Rust code
+        # Style/correctness linter: any warning fails the run, before the slow
+        # build starts, so lint problems surface in seconds instead of weeks.
+        run: cargo clippy --lib -- -D warnings
+        working-directory: src-tauri
 
       - name: Set app version from tag
         # A v* tag build stamps that version into the app and installers, so
