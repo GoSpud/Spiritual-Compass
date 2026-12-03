@@ -218,7 +218,7 @@ fn percent_decode(s: &str) -> String {
 }
 
 fn is_hex(b: u8) -> bool {
-    matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F')
+    b.is_ascii_hexdigit()
 }
 
 /// Find the OPF path declared in META-INF/container.xml.
@@ -242,7 +242,10 @@ fn find_opf_path(zip: &mut ZipArchive<std::fs::File>) -> Result<String, String> 
 // namespace prefix works)
 // ---------------------------------------------------------------------------
 
-fn parse_opf(xml: &[u8]) -> Result<(String, String, Vec<ManifestItem>, Vec<String>, Option<String>), String> {
+/// OPF metadata: title, author, manifest items, spine order, optional cover href.
+type OpfMeta = (String, String, Vec<ManifestItem>, Vec<String>, Option<String>);
+
+fn parse_opf(xml: &[u8]) -> Result<OpfMeta, String> {
     let text = String::from_utf8_lossy(xml);
 
     // <dc:title>/<dc:creator> — any namespace prefix.

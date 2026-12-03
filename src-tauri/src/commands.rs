@@ -533,7 +533,7 @@ pub fn seed_library_if_empty(db: &Db, data_dir: &Path) -> Result<usize, String> 
 
 /// Store each chapter's plain text in `book_chapters` for full-text search.
 /// Takes an already-locked connection (callers hold the lock); must NOT re-lock or we deadlock.
-fn index_book_for_search(conn: &rusqlite::Connection, path: &PathBuf, category: &str, book_id: i64) {
+fn index_book_for_search(conn: &rusqlite::Connection, path: &Path, category: &str, book_id: i64) {
     // Bibles are indexed per real chapter so a search hit opens at the right place.
     let texts: Vec<String> = if category == "Bibles" {
         match build_bible_model(path.to_str().unwrap()) {
@@ -566,7 +566,7 @@ fn index_book_for_search(conn: &rusqlite::Connection, path: &PathBuf, category: 
 }
 
 /// Convenience: the spine chapters of a book's EPUB (for raw-text indexing fallback).
-fn parsed_chapters(path: &PathBuf) -> Vec<epub_parser::Chapter> {
+fn parsed_chapters(path: &Path) -> Vec<epub_parser::Chapter> {
     match epub_parser::parse_epub(path.to_str().unwrap()) {
         Ok(p) => p.chapters,
         Err(e) => { eprintln!("could not parse for indexing: {}", e); Vec::new() }
@@ -1224,7 +1224,7 @@ pub async fn add_bookmark(state: State<'_, AppState>, book_id: i64, chapter_inde
         (book_id, chapter_index, scroll_offset),
     ).map_err(db_err)?;
     let id = conn.last_insert_rowid();
-    Ok(conn.query_row("SELECT id, book_id, chapter_index, scroll_offset, created_at FROM bookmarks WHERE id = ?", [id], |r| {
+    conn.query_row("SELECT id, book_id, chapter_index, scroll_offset, created_at FROM bookmarks WHERE id = ?", [id], |r| {
         Ok(BookmarkRow {
             id: r.get(0)?,
             book_id: r.get(1)?,
@@ -1232,7 +1232,7 @@ pub async fn add_bookmark(state: State<'_, AppState>, book_id: i64, chapter_inde
             scroll_offset: r.get(3)?,
             created_at: r.get(4)?,
         })
-    }).map_err(|e| e.to_string())?)
+    }).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1294,6 +1294,9 @@ fn map_note_row(r: &rusqlite::Row) -> rusqlite::Result<NoteRow> {
     })
 }
 
+// Every argument is a separate field the notes drawer sends; bundling them into a
+// struct would only move the same list into a `#[derive(Deserialize)]` type.
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn add_highlight(state: State<'_, AppState>, book_id: i64, chapter_index: i32, scroll_offset: f64, text: String, verse_number: Option<i32>, color: Option<String>, ordinal: Option<i64>) -> Result<HighlightRow, String> {
     let color = safe_color(color);
@@ -1303,7 +1306,7 @@ pub async fn add_highlight(state: State<'_, AppState>, book_id: i64, chapter_ind
         (book_id, chapter_index, scroll_offset, text, verse_number, color, ordinal),
     ).map_err(db_err)?;
     let id = conn.last_insert_rowid();
-    Ok(conn.query_row(&format!("SELECT {} FROM highlights WHERE id = ?", HIGHLIGHT_COLS), [id], map_highlight_row).map_err(|e| e.to_string())?)
+    conn.query_row(&format!("SELECT {} FROM highlights WHERE id = ?", HIGHLIGHT_COLS), [id], map_highlight_row).map_err(|e| e.to_string())
 }
 
 /// Recolour an existing highlight — the marker palette in the notes drawer.
@@ -1313,7 +1316,7 @@ pub async fn set_highlight_color(state: State<'_, AppState>, id: i64, color: Str
     let conn = state.db.lock();
     let n = conn.execute("UPDATE highlights SET color = ? WHERE id = ?", (&color, id)).map_err(db_err)?;
     if n == 0 { return Err("highlight not found".into()); }
-    Ok(conn.query_row(&format!("SELECT {} FROM highlights WHERE id = ?", HIGHLIGHT_COLS), [id], map_highlight_row).map_err(|e| e.to_string())?)
+    conn.query_row(&format!("SELECT {} FROM highlights WHERE id = ?", HIGHLIGHT_COLS), [id], map_highlight_row).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1341,7 +1344,7 @@ pub async fn add_note(state: State<'_, AppState>, book_id: i64, chapter_index: i
         (book_id, chapter_index, scroll_offset, text, verse_number),
     ).map_err(db_err)?;
     let id = conn.last_insert_rowid();
-    Ok(conn.query_row("SELECT id, book_id, chapter_index, scroll_offset, text, verse_number, created_at FROM notes WHERE id = ?", [id], map_note_row).map_err(|e| e.to_string())?)
+    conn.query_row("SELECT id, book_id, chapter_index, scroll_offset, text, verse_number, created_at FROM notes WHERE id = ?", [id], map_note_row).map_err(|e| e.to_string())
 }
 
 #[tauri::command]

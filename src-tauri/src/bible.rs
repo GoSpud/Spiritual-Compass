@@ -3,12 +3,13 @@
 //! with proper book/chapter/verse structure and can be navigated chapter by chapter.
 //!
 //! Formats handled (all found in real user libraries):
-//!   * escaped-XML  — `<book number="1">` / `<chapter number="1">` / `<verse number="1">…</verse>`
-//!                    pasted into HTML paragraph soup (CSB, NKJV, NASB, NRSV, RSV, LSB).
-//!   * calibre      — a stream of `Old|New <book> <chapter> <verse> text` tokens
-//!                    (NIV and other Calibre exports), often one giant line.
-//!   * inline       — paragraphs beginning with an `N:M` verse marker, one file per book
-//!                    (KJV). Book name comes from its canonical index.
+//!
+//! - **escaped-XML** — `<book number="1">` / `<chapter number="1">` / `<verse number="1">…</verse>`
+//!   pasted into HTML paragraph soup (CSB, NKJV, NASB, NRSV, RSV, LSB).
+//! - **calibre** — a stream of `Old|New <book> <chapter> <verse> text` tokens
+//!   (NIV and other Calibre exports), often one giant line.
+//! - **inline** — paragraphs beginning with an `N:M` verse marker, one file per book
+//!   (KJV). Book name comes from its canonical index.
 //!
 //! The canonical 66-book Protestant canon labels books by index; chapter and verse
 //! numbers always come from the source itself so each translation reads as-is.
