@@ -277,27 +277,14 @@ fn fetch_books(conn: &rusqlite::Connection) -> Result<Vec<BookWithProgress>, Str
 }
 
 #[tauri::command]
-pub async fn list_books(state: State<'_, AppState>, category: Option<String>, search: Option<String>) -> Result<Vec<BookWithProgress>, String> {
+/// Every book with its reading progress. Filtering and search are done in the
+/// UI over this one list, so the shelf never re-queries while you type.
+pub async fn list_books(state: State<'_, AppState>) -> Result<Vec<BookWithProgress>, String> {
     let conn = state.db.lock();
     let mut all = fetch_books(&conn)?;
-    if let Some(cat) = category {
-        all.retain(|b| b.book.category == cat);
-    }
-    if let Some(q) = search {
-        let q = q.to_lowercase();
-        all.retain(|b| {
-            b.book.title.to_lowercase().contains(&q) || b.book.author.to_lowercase().contains(&q)
-        });
-    }
     // Alphabetical with natural number ordering (Volume 2 before Volume 10).
     all.sort_by(|x, y| natural_cmp(&x.book.title, &y.book.title));
     Ok(all)
-}
-
-#[tauri::command]
-pub async fn get_book(state: State<'_, AppState>, id: i64) -> Result<Option<BookWithProgress>, String> {
-    let conn = state.db.lock();
-    Ok(fetch_books(&conn)?.into_iter().find(|b| b.book.id == id))
 }
 
 #[tauri::command]

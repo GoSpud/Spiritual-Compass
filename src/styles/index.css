@@ -100,17 +100,9 @@ body {
 }
 
 /* ------------------------------------------------------------------ */
-/*  Bible chapters — uniform per-chapter breaks inside a whole-book    */
-/*  page. The backend splits each book into <section class="bible-     */
-/*  chapter"> blocks with an h2 title; we style the break + heading so */
-/*  long books read in clean, scannable chapters.                      */
+/*  Bible chapter headings (rendered by bible.rs as a <header> per     */
+/*  chapter page, above one <p> per verse).                            */
 /* ------------------------------------------------------------------ */
-.bible-chapter {
-  margin: 0 0 1.75em;
-}
-.bible-chapter:last-child {
-  margin-bottom: 0;
-}
 .bible-chapter-title {
   font-family: "Inter", system-ui, sans-serif;
   font-size: 0.82em;
@@ -482,66 +474,6 @@ body {
   .shelf-caption {
     font-size: 0.66rem;
   }
-}
-
-/* Continue-reading card */
-.continue-card {
-  display: flex;
-  align-items: center;
-  gap: 0.85rem;
-  width: 100%;
-  text-align: left;
-  margin-bottom: 0.85rem;
-  padding: 0.7rem 0.9rem;
-  border: 1px solid var(--border);
-  border-radius: 0.75rem;
-  background: var(--bg-elevated);
-  box-shadow: var(--shadow);
-  cursor: pointer;
-  transition: opacity 160ms ease, transform 160ms ease;
-}
-.continue-card:hover {
-  opacity: 0.92;
-  transform: translateY(-1px);
-}
-.continue-card:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-.continue-card-icon {
-  font-size: 1.5rem;
-  line-height: 1;
-}
-.continue-card-body {
-  display: flex;
-  flex-direction: column;
-  gap: 0.1rem;
-  min-width: 0;
-  flex: 1;
-}
-.continue-card-eyebrow {
-  font-size: 0.66rem;
-  font-weight: 700;
-  letter-spacing: 0.09em;
-  text-transform: uppercase;
-  color: var(--accent);
-}
-.continue-card-title {
-  font-size: 0.95rem;
-  font-weight: 600;
-  color: var(--text);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.continue-card-progress {
-  flex-shrink: 0;
-  font-size: 0.8rem;
-  font-weight: 600;
-  color: var(--text-muted);
-  padding: 0.25rem 0.6rem;
-  border: 1px solid var(--border);
-  border-radius: 999px;
 }
 
 /* Daily verse / devotion card */

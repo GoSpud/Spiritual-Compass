@@ -37,14 +37,6 @@ export interface ReadingProgress {
   updated_at: string;
 }
 
-export interface Bookmark {
-  id: number;
-  book_id: number;
-  chapter_index: number;
-  scroll_offset: number;
-  created_at: string;
-}
-
 /** A book with its progress (nullable) joined in. */
 export interface BookWithProgress extends Book {
   percent: number | null;

@@ -39,7 +39,7 @@ export default function App() {
 
   const loadBooks = useCallback(async () => {
     try {
-      const rows: BookWithProgress[] = await invoke("list_books", { category: undefined, search: null });
+      const rows: BookWithProgress[] = await invoke("list_books");
       setBooks(rows);
     } catch (e) {
       console.error("failed to list books", e);

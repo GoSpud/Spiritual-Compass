@@ -57,7 +57,6 @@ pub fn run() {
             commands::library_seeding,
             commands::list_books,
             commands::search_books,
-            commands::get_book,
             commands::delete_book,
             commands::update_book_category,
             commands::import_epubs,
