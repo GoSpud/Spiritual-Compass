@@ -545,8 +545,13 @@ pub fn seed_library_if_empty(db: &Db, data_dir: &Path) -> Result<usize, String> 
         remove_copied(&imported);
         return Err(format!("seeding failed, will retry next launch: {}", e));
     }
-    // Back to crash-safe defaults for everything after the seed.
-    let conn = db.lock();
+    // Back to crash-safe defaults for everything after the seed. This reuses the
+    // connection locked at the top of the function: `Db` is an ordinary
+    // (non-reentrant) mutex and that guard is still held, so locking it a second
+    // time here deadlocked the seeding thread for good. The library had already
+    // committed by then, but `library-ready` was never emitted and every later
+    // command queued behind a lock nobody was going to release — so a first
+    // launch sat on "Setting up your library..." until it was restarted.
     let _ = conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA cache_size=0;");
     drop(conn);
     Ok(imported.len())
