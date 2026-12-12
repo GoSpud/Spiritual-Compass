@@ -3,25 +3,13 @@ import { invoke } from "@tauri-apps/api/core";
 import { invokeSerial } from "../../ipc";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { HL_COLORS, type BookWithProgress, type Highlight, type ReadingProgress } from "../../types";
+import { HL_COLORS, type BibleTocBook, type BookWithProgress, type Highlight, type ReadingProgress, type TocVerse } from "../../types";
 import { useTheme } from "../../theme/ThemeProvider";
 import { TEXT_COLOR_ORDER } from "../../theme/ThemeProvider";
 import type { ThemeName } from "../../theme/ThemeProvider";
 import { BookmarkDrawer } from "./BookmarkDrawer";
 import { NotesDrawer } from "./NotesDrawer";
 import { applyHighlights, findSelectionOrdinal } from "./highlightMarks";
-
-/** Book-level table of contents for a Bible (flat chapter indices). */
-interface BibleTocBook {
-  no: number;
-  name: string;
-  chapters: Array<{ index: number; chapter_no: number; verse_count: number }>;
-}
-
-interface TocVerse {
-  number: number;
-  text: string;
-}
 
 interface ChapterInfo {
   index: number;

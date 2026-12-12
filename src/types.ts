@@ -124,3 +124,24 @@ export interface ImportReport {
   imported: { id: number; title: string; author: string; category: string }[];
   failed: { path: string; error: string }[];
 }
+
+/** One chapter in a Bible's table of contents. `index` is the flat chapter index
+ *  the reader works with; `chapter_no` is the number printed in the text. */
+export interface BibleTocChapter {
+  index: number;
+  chapter_no: number;
+  verse_count: number;
+}
+
+/** A real book inside a Bible translation (Genesis, Romans, …). */
+export interface BibleTocBook {
+  no: number;
+  name: string;
+  chapters: BibleTocChapter[];
+}
+
+/** A verse inside a Bible chapter, for the navigator sidebar. */
+export interface TocVerse {
+  number: number;
+  text: string;
+}
