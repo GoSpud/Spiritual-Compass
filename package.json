@@ -1,7 +1,7 @@
 {
   "name": "spiritual-compass",
   "private": true,
-  "version": "1.4.0",
+  "version": "1.5.0",
   "type": "module",
   "description": "Spiritual Compass — a modern EPUB reader and library for Windows.",
   "scripts": {
