@@ -588,14 +588,18 @@ export function ReaderView({ book, initialChapter, onBack }: {
   return (
     <div className="flex h-full flex-col">
       {/* Top bar */}
+      {/* Three equal columns so the title is centred in the whole bar. With flex
+          and a `flex-1` title, the Bookmarks/Notes group pushed the title left of
+          centre by half its own width. */}
       <header
-        className="flex items-center justify-between px-4 py-2.5 border-b themed-surface shrink-0"
-        style={{ borderColor: "var(--border)", background: "var(--reader-surface)" }}
+        className="grid items-center gap-4 px-4 py-2.5 border-b themed-surface shrink-0"
+        style={{ borderColor: "var(--border)", background: "var(--reader-surface)", gridTemplateColumns: "1fr auto 1fr" }}
       >
-        <div className="flex-1 text-center px-4 min-w-0">
+        <span aria-hidden="true" />
+        <div className="min-w-0 text-center">
           <p className="text-sm font-medium truncate">{book.title}</p>
         </div>
-        <div className="flex items-center gap-4">
+        <div className="flex items-center gap-4 justify-self-end">
           <button onClick={() => setBookmarksOpen(true)} className="text-sm flex items-center gap-1.5 hover:opacity-80 transition-opacity" title="Bookmarks">
             🔖 Bookmarks
           </button>
