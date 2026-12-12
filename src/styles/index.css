@@ -259,6 +259,12 @@ body {
 .shelf-slot {
   position: relative;
   width: var(--shelf-book-w);
+  /* Insurance rather than layout. If the width above ever fails to compute in
+     a given engine, the slot falls back to auto and — with shrinking disabled —
+     collapses to whatever its content happens to be, which is books jammed
+     against each other. A floor keeps them apart even in that case. Mirrors
+     SHELF_MIN_BOOK in LibraryView. */
+  min-width: 104px;
   flex-shrink: 0;
   z-index: 1;
 }
@@ -399,6 +405,9 @@ body {
 
 .shelf-caption {
   width: var(--shelf-book-w);
+  /* The same floor as the book above it, so a caption never crowds its
+     neighbour if that width fails to compute either. */
+  min-width: 104px;
   flex-shrink: 0;
   margin: 0;
   text-align: center;

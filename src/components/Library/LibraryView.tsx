@@ -30,6 +30,20 @@ const FILTER_ICONS: Record<Filter, string> = {
 const SHELF_GAP = 14;
 const SHELF_MIN_BOOK = 104; // a cover narrower than this stops being readable
 const SHELF_MAX_COLS = 6;
+// Two more measurements the old count left out, both of which it treated as
+// though they were not there: the measuring wrapper's own px-6 padding, and the
+// row's 6px each side. Together they are 60px of room the books do not get,
+// which is enough to pick one column too many and squeeze every cover below
+// SHELF_MIN_BOOK. The plank is also capped and centred, and the books inherit
+// that cap rather than the width of whatever holds it.
+const SHELF_ROW_PAD = 12;
+const SHELF_MAX_SECTION = 1240;
+
+/** Content-box width — the basis ResizeObserver reports, padding excluded. */
+function contentWidth(el: HTMLElement): number {
+  const s = getComputedStyle(el);
+  return el.clientWidth - parseFloat(s.paddingLeft || "0") - parseFloat(s.paddingRight || "0");
+}
 
 /** How many books fit on one plank, measured from the shelf's own width. */
 function useShelfColumns(ref: RefObject<HTMLElement | null>): number {
@@ -38,11 +52,19 @@ function useShelfColumns(ref: RefObject<HTMLElement | null>): number {
     const el = ref.current;
     if (!el) return;
     const measure = (w: number) => {
+      // clientWidth includes the element's own padding; ResizeObserver's
+      // contentRect excludes it. Measuring one on mount and the other on
+      // resize gave two different answers for the same element, so the shelf
+      // was chunked for one count and drawn for another until something
+      // resized it. Both now measure the content box.
+      // A zero reading means nothing has been laid out yet.
+      const outer = w > 0 ? w : window.innerWidth;
+      const shelf = Math.min(outer, SHELF_MAX_SECTION) - SHELF_ROW_PAD;
       // Largest count whose books still clear the minimum width.
-      const fit = Math.floor((w + SHELF_GAP) / (SHELF_MIN_BOOK + SHELF_GAP));
+      const fit = Math.floor((shelf + SHELF_GAP) / (SHELF_MIN_BOOK + SHELF_GAP));
       setCols(Math.max(1, Math.min(SHELF_MAX_COLS, fit)));
     };
-    measure(el.clientWidth);
+    measure(contentWidth(el));
     const ro = new ResizeObserver((entries) => {
       for (const e of entries) measure(e.contentRect.width);
     });
