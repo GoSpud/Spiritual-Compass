@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import type { BookWithProgress, Category, SearchHit, DailyVerse, ImportReport } from "../../types";
@@ -18,8 +18,39 @@ const FILTER_ICONS: Record<Filter, string> = {
   "Bibles": "✝️",
 };
 
-// Books per shelf row — each row is rendered as books standing on a plank.
-const PER_SHELF = 6;
+// Shelf geometry, kept in step with the CSS in index.css.
+//
+// The number of books on a plank used to be a fixed 6 and each book was sized
+// from the *viewport* (13.5vw). That is wrong twice over: the sidebar takes a
+// fixed 256px off the front of the shelf, so a width measured from the whole
+// window always overshoots, and because the sidebar keeps its size while the
+// window shrinks it eats a bigger share each time — so the shelf overflowed by
+// 85px on a 1280 window and by 155px on a 900 one. Books now fit the space the
+// shelf actually has, and the count adapts to it instead of being pinned.
+const SHELF_GAP = 14;
+const SHELF_MIN_BOOK = 104; // a cover narrower than this stops being readable
+const SHELF_MAX_COLS = 6;
+
+/** How many books fit on one plank, measured from the shelf's own width. */
+function useShelfColumns(ref: RefObject<HTMLElement | null>): number {
+  const [cols, setCols] = useState(SHELF_MAX_COLS);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const measure = (w: number) => {
+      // Largest count whose books still clear the minimum width.
+      const fit = Math.floor((w + SHELF_GAP) / (SHELF_MIN_BOOK + SHELF_GAP));
+      setCols(Math.max(1, Math.min(SHELF_MAX_COLS, fit)));
+    };
+    measure(el.clientWidth);
+    const ro = new ResizeObserver((entries) => {
+      for (const e of entries) measure(e.contentRect.width);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [ref]);
+  return cols;
+}
 
 export function LibraryView({ books, filter, onFilterChange, onBookChanged, onOpenBook, onOpenAt, searchReady }: {
   books: BookWithProgress[];
@@ -62,6 +93,10 @@ export function LibraryView({ books, filter, onFilterChange, onBookChanged, onOp
   // back to the top when they take over (and when the shelves come back).
   const mainRef = useRef<HTMLElement>(null);
   useEffect(() => { mainRef.current?.scrollTo({ top: 0 }); }, [isSearching]);
+
+  // The element whose width decides how many books fit on a plank.
+  const shelfRef = useRef<HTMLDivElement>(null);
+  const cols = useShelfColumns(shelfRef);
 
   // Fetch today's daily verse once on mount.
   useEffect(() => {
@@ -107,11 +142,11 @@ export function LibraryView({ books, filter, onFilterChange, onBookChanged, onOp
   // Chunk the visible books into shelf rows (one row per wooden plank).
   const shelfRows = useMemo(() => {
     const rows: BookWithProgress[][] = [];
-    for (let i = 0; i < visible.length; i += PER_SHELF) {
-      rows.push(visible.slice(i, i + PER_SHELF));
+    for (let i = 0; i < visible.length; i += cols) {
+      rows.push(visible.slice(i, i + cols));
     }
     return rows;
-  }, [visible]);
+  }, [visible, cols]);
 
   // Keyboard navigation: arrow keys move focus between books, Enter opens, Escape clears search.
   useEffect(() => {
@@ -170,7 +205,7 @@ export function LibraryView({ books, filter, onFilterChange, onBookChanged, onOp
   return (
     <div className="flex h-full">
       {/* Sidebar */}
-      <aside className="w-64 shrink-0 border-r themed-surface flex flex-col" style={{ borderColor: "var(--border)" }}>
+      <aside className="library-sidebar shrink-0 border-r themed-surface flex flex-col" style={{ borderColor: "var(--border)" }}>
         <div className="p-4 space-y-2">
           <div className="px-2 text-[11px] font-semibold uppercase tracking-wider opacity-50">
             Categories
@@ -244,7 +279,7 @@ export function LibraryView({ books, filter, onFilterChange, onBookChanged, onOp
           </div>
         )}
 
-        <div className="px-6 pb-2">
+        <div className="px-6 pb-2" ref={shelfRef}>
           {!isSearching && daily && (() => {
             const dvBook = books.find((b) => b.id === daily.book_id);
             if (!dvBook) return null;
@@ -291,7 +326,8 @@ export function LibraryView({ books, filter, onFilterChange, onBookChanged, onOp
               {shelfRows.map((row, i) => (
                 <section
                   key={i}
-                  className={row.length < PER_SHELF ? "shelf-section is-short" : "shelf-section"}
+                  className={row.length < cols ? "shelf-section is-short" : "shelf-section"}
+                  style={{ "--shelf-cols": cols } as CSSProperties}
                 >
                   <div className="shelf-row">
                     {row.map((b) => (

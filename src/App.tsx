@@ -4,8 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { invokeSerial } from "./ipc";
 import { LibraryView } from "./components/Library/LibraryView";
 import { ReaderView } from "./components/Reader/ReaderView";
-import { BiblePicker } from "./components/Reader/BiblePicker";
-import type { BookWithProgress, Category, ReadingProgress } from "./types";
+import type { BookWithProgress, Category } from "./types";
 import { CATEGORIES } from "./types";
 
 // Remember which book was last opened so the library can offer a
@@ -20,10 +19,6 @@ export default function App() {
   const [initialChapter, setInitialChapter] = useState<number | null>(null);
   // Lifted books state — persists across unmount/remount when navigating to/from reader.
   const [books, setBooks] = useState<BookWithProgress[]>([]);
-  // A Bible clicked from the shelf waits here for its book and chapter to be
-  // chosen. Never shown when saved progress exists (resume instead), or when a
-  // search result asked for one specific chapter.
-  const [biblePick, setBiblePick] = useState<BookWithProgress | null>(null);
 
   // The visible category lives here rather than in LibraryView so it survives a
   // trip into the reader: LibraryView unmounts on open, and if the filter lived
@@ -42,16 +37,13 @@ export default function App() {
     invokeSerial("set_setting", { key: "lastFilter", value: c }).catch(() => {});
   }, []);
 
-  // Opening from the shelf. Bibles have real internal structure, so a fresh one
-  // goes to the book/chapter picker rather than straight into Genesis 1; one that
-  // already has saved progress resumes where reading stopped.
-  const openFromShelf = useCallback(async (b: BookWithProgress) => {
+  // Opening from the shelf. Every book goes straight to the reader — Bibles
+  // included. The reader resumes saved progress on its own, and its sidebar
+  // carries the book/chapter navigator, so there is nothing to choose here.
+  const openFromShelf = useCallback((b: BookWithProgress) => {
     setInitialChapter(null);
     rememberLastRead(b);
-    if (b.category !== "Bibles") { setOpenBook(b); return; }
-    const progress = await invoke<ReadingProgress | null>("get_progress", { bookId: b.id }).catch(() => null);
-    if (progress) setOpenBook(b);
-    else setBiblePick(b);
+    setOpenBook(b);
   }, []);
 
   const loadBooks = useCallback(async () => {
@@ -114,20 +106,6 @@ export default function App() {
         <p className="text-sm">Setting up your library…</p>
         <p className="text-xs opacity-70">This happens only on first launch.</p>
       </div>
-    );
-  }
-
-  if (biblePick) {
-    return (
-      <BiblePicker
-        book={biblePick}
-        onPick={(chapterIndex) => {
-          setInitialChapter(chapterIndex);
-          setOpenBook(biblePick);
-          setBiblePick(null);
-        }}
-        onBack={() => setBiblePick(null)}
-      />
     );
   }
 

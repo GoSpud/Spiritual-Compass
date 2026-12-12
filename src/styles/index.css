@@ -223,6 +223,13 @@ body {
 /* ------------------------------------------------------------------ */
 /*  Shelf library — books leaning back on a wooden plank               */
 /* ------------------------------------------------------------------ */
+/* The category rail. A fixed 256px is fine on a wide window but crowds the
+   shelf as the window narrows, and the shelf is the part that needs the room:
+   it scales with what it is given, the rail does not. */
+.library-sidebar {
+  width: clamp(176px, 20vw, 256px);
+}
+
 /* Shelf rows — books lean back on a wooden plank */
 .shelf-section {
   display: flex;
@@ -231,13 +238,20 @@ body {
   width: 100%;
   max-width: 1240px;
   margin: 0 auto;
-  --shelf-book-w: clamp(104px, 13.5vw, 177px);
+  /* Books share out the plank's own width, so a row always fits exactly.
+     --shelf-cols is measured and set by LibraryView, and --shelf-gap is kept
+     in step with SHELF_GAP there. Sizing from the viewport instead (13.5vw)
+     ignored the sidebar and pushed the last book off the edge. */
+  --shelf-cols: 6;
+  --shelf-gap: 14px;
+  --shelf-book-w: calc((100% - (var(--shelf-cols) - 1) * var(--shelf-gap)) / var(--shelf-cols));
 }
 
 .shelf-row {
   display: flex;
   justify-content: space-between;
   align-items: flex-end;
+  gap: var(--shelf-gap);
   width: 100%;
   padding: 0 6px;
 }
@@ -363,12 +377,13 @@ body {
   pointer-events: none;
 }
 
-/* Short rows (fewer than 6 books) hug the left edge, keeping the same
-   column pitch as full rows so books line up across the shelf */
+/* Short rows (fewer books than the plank holds) hug the left edge. They keep
+   a full row's pitch for free, because the gap is unchanged — the old rule
+   recomputed the gap assuming exactly 6 columns, which mis-spaced every short
+   row and drifted the further the row was from six books. */
 .shelf-section.is-short .shelf-row,
 .shelf-section.is-short .shelf-captions {
   justify-content: flex-start;
-  gap: calc((100% - 12px - 6 * var(--shelf-book-w)) / 5);
 }
 
 /* Captions directly under the plank, aligned to the books */
@@ -377,6 +392,7 @@ body {
   z-index: 1;
   display: flex;
   justify-content: space-between;
+  gap: var(--shelf-gap);
   padding: 10px 6px 0;
   width: 100%;
 }
