@@ -643,7 +643,17 @@ export function ReaderView({ book, initialChapter, onBack }: {
         className="grid items-center gap-4 px-4 py-2.5 border-b themed-surface shrink-0"
         style={{ borderColor: "var(--border)", background: "var(--reader-surface)", gridTemplateColumns: "1fr auto 1fr" }}
       >
-        <span aria-hidden="true" />
+        {/* The only visible way out of a book. The mouse back button is a
+            convenience, not the entry point: on a tablet or phone it does not
+            exist, and Escape is not bound either, so without this there is no
+            way back to the library at all. leave() saves the position first. */}
+        <button
+          onClick={leave}
+          className="text-sm flex items-center gap-1.5 justify-self-start hover:opacity-80 transition-opacity"
+          title="Back to library"
+        >
+          ← Library
+        </button>
         <div className="min-w-0 text-center">
           <p className="text-sm font-medium truncate">{book.title}</p>
         </div>
