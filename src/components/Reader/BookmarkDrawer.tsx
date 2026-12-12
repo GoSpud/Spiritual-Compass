@@ -21,6 +21,7 @@ export function BookmarkDrawer({
   onClose,
   onJump,
   onAdd,
+  canAdd = true,
 }: {
   bookId: number;
   open: boolean;
@@ -28,6 +29,8 @@ export function BookmarkDrawer({
   onJump: (chapterIndex: number, scrollOffset: number) => void;
   /** Called to persist a bookmark at the reader's current position. */
   onAdd: () => Promise<void>;
+  /** False when no page is open, so there is no "current position" to save. */
+  canAdd?: boolean;
 }) {
   const [items, setItems] = useState<BookmarkRow[]>([]);
   const [chapters, setChapters] = useState<ChapterInfo[]>([]);
@@ -101,10 +104,12 @@ export function BookmarkDrawer({
         <footer className="p-3 border-t" style={{ borderColor: "var(--border)" }}>
           <button
             onClick={add}
-            className="w-full rounded-lg py-2 text-sm font-medium transition-opacity hover:opacity-80"
+            disabled={!canAdd}
+            title={canAdd ? undefined : "Open a chapter first"}
+            className="w-full rounded-lg py-2 text-sm font-medium transition-opacity hover:opacity-80 disabled:opacity-40 disabled:cursor-not-allowed"
             style={{ background: "var(--accent)", color: "#1c1a17" }}
           >
-            + Add bookmark at current position
+            {canAdd ? "+ Add bookmark at current position" : "Open a chapter first"}
           </button>
         </footer>
       </aside>

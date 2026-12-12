@@ -841,7 +841,13 @@ export function ReaderView({ book, initialChapter, onBack }: {
         </div>
       )}
 
-      <BookmarkDrawer bookId={book.id} open={bookmarksOpen} onClose={() => setBookmarksOpen(false)} onAdd={addBookmarkAtCurrent} onJump={(ch, off) => {
+      <BookmarkDrawer bookId={book.id} open={bookmarksOpen} onClose={() => setBookmarksOpen(false)} onAdd={addBookmarkAtCurrent} canAdd={!awaitingPick} onJump={(ch, off) => {
+        // A freshly opened Bible sits on the "choose a book and chapter" prompt,
+        // which is drawn *instead* of the page. Setting chapterIndex alone left
+        // that prompt up, so a bookmark looked dead until you happened to pick
+        // through the navigator first (that path calls jumpTo, which clears it).
+        // A saved bookmark is a destination like any other: leave the prompt.
+        setAwaitingPick(false);
         if (ch !== chapterIndex) {
           // Apply the offset once the target chapter has rendered, not to this one.
           pendingScrollRef.current = { chapter: ch, off };
@@ -865,6 +871,8 @@ export function ReaderView({ book, initialChapter, onBack }: {
         getSelection={() => selectionRef.current}
         clearSelection={() => { selectionRef.current = null; }}
         onJump={(ch, off, verse) => {
+          // Same trap as bookmarks: jump out of the "choose a book" prompt.
+          setAwaitingPick(false);
           if (ch !== chapterIndex) setChapterIndex(ch);
           if (verse != null) {
             // A verse jump owns the scroll: drop any scroll offset left over
