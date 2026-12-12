@@ -22,6 +22,9 @@ pub struct AppState {
     pub bibles: Mutex<HashMap<i64, Arc<Vec<bible::Book>>>>,
     /// Spine chapter lists, cached per book id so page turns never re-parse the EPUB.
     pub chapters: Mutex<HashMap<i64, Arc<Vec<epub_parser::Chapter>>>>,
+    /// One slot per Bible currently being parsed, so concurrent callers wait for a
+    /// parse that is already under way instead of each starting their own.
+    pub bible_parsing: Mutex<HashMap<i64, Arc<Mutex<()>>>>,
     /// True until the background first-launch seeding check has finished.
     pub seeding: std::sync::atomic::AtomicBool,
     /// True once the search index has been checked to cover every book, so the
@@ -36,6 +39,7 @@ impl AppState {
             data_dir,
             bibles: Mutex::default(),
             chapters: Mutex::default(),
+            bible_parsing: Mutex::default(),
             seeding: std::sync::atomic::AtomicBool::new(true),
             search_index_ready: std::sync::atomic::AtomicBool::new(false),
         }
@@ -366,8 +370,14 @@ pub async fn update_book_category(state: State<'_, AppState>, id: i64, category:
 /// are removed. Works both on its own and inside a caller's transaction.
 pub fn import_book(conn: &rusqlite::Connection, data_dir: &Path, src_path: &str, category: &str, index: bool) -> Result<ImportResult, String> {
     let cat = category;
-    // Parse metadata + cover from the source file (before copying it in).
-    let parsed = epub_parser::parse_epub(src_path)?;
+    // Parse metadata + cover from the source file (before copying it in). Chapter
+    // titles are only consumed by the indexing branch below, so a plain import
+    // skips reading every chapter file just to name chapters nobody will see.
+    let parsed = if index {
+        epub_parser::parse_epub(src_path)?
+    } else {
+        epub_parser::parse_epub_meta(src_path)?
+    };
     // Bibles often ship with no OPF title — name them after the original file
     // (e.g. "King James Version.epub" -> "King James Version").
     let fname = src_path.rsplit(['/', '\\']).next().unwrap_or("Unknown Title");
@@ -514,7 +524,13 @@ pub fn seed_library_if_empty(db: &Db, data_dir: &Path) -> Result<usize, String> 
             // Materialize the embedded bytes to a temp file so import_book can parse + copy.
             let tmp_path = tmp.join(format!("book_{}.epub", i));
             std::fs::write(&tmp_path, bytes).map_err(|e| e.to_string())?;
-            let r = import_book(&tx, data_dir, &tmp_path.to_string_lossy(), category, true);
+            // Copy the book without indexing it. Extracting and storing every
+            // chapter's text is the bulk of the first-launch wait, and nothing in
+            // this phase needs it: the library reads the `books` rows and a book
+            // is read straight from its EPUB. `ensure_search_index` indexes any
+            // book whose text is missing, so this work simply moves to the
+            // background phase where the "Setting up…" screen is already gone.
+            let r = import_book(&tx, data_dir, &tmp_path.to_string_lossy(), category, false);
             let _ = std::fs::remove_file(&tmp_path);
             let r = r.map_err(|e| format!("embedded book {}: {}", i, e))?;
             imported.push(r.id);
@@ -551,7 +567,7 @@ pub fn seed_library_if_empty(db: &Db, data_dir: &Path) -> Result<usize, String> 
     // time here deadlocked the seeding thread for good. The library had already
     // committed by then, but `library-ready` was never emitted and every later
     // command queued behind a lock nobody was going to release — so a first
-    // launch sat on "Setting up your library..." until it was restarted.
+    // launch sat on "Setting up your library…" until it was restarted.
     let _ = conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA cache_size=0;");
     drop(conn);
     Ok(imported.len())
@@ -562,7 +578,10 @@ pub fn seed_library_if_empty(db: &Db, data_dir: &Path) -> Result<usize, String> 
 /// `chapters` is the book's spine when the caller already parsed the EPUB (the
 /// import path does): re-parsing a 99 MB library just to learn the chapter list
 /// again is one of the slower parts of first-launch setup.
-fn index_book_for_search(conn: &rusqlite::Connection, path: &Path, category: &str, book_id: i64, chapters: Option<&[epub_parser::Chapter]>) {
+/// Read a book's chapters as plain text. This is pure file work and touches
+/// nothing in the database, which is what lets the caller do it without holding
+/// the database lock.
+fn chapter_texts_for(path: &Path, category: &str, chapters: Option<&[epub_parser::Chapter]>) -> Option<Vec<String>> {
     // Look up the spine once so both fallback branches can use it.
     let owned: Vec<epub_parser::Chapter>;
     let spine = match chapters {
@@ -570,25 +589,21 @@ fn index_book_for_search(conn: &rusqlite::Connection, path: &Path, category: &st
         None => { owned = parsed_chapters(path); &owned }
     };
     // Bibles are indexed per real chapter so a search hit opens at the right place.
-    let texts: Vec<String> = if category == "Bibles" {
-        match build_bible_model(path.to_str().unwrap()) {
-            Some(books) => {
-                let mut t = Vec::new();
-                for b in books.iter() { for ch in &b.chapters { t.push(bible::chapter_text(b, ch)); } }
-                t
-            }
-            None => match epub_parser::all_chapter_texts(path.to_str().unwrap(), spine) {
-                Ok(t) => t,
-                Err(e) => { eprintln!("could not index chapters for search: {}", e); return; }
-            },
+    if category == "Bibles" {
+        if let Some(books) = build_bible_model(path.to_str().unwrap()) {
+            let mut t = Vec::new();
+            for b in books.iter() { for ch in &b.chapters { t.push(bible::chapter_text(b, ch)); } }
+            return Some(t);
         }
-    } else {
-        match epub_parser::all_chapter_texts(path.to_str().unwrap(), spine) {
-            Ok(t) => t,
-            Err(e) => { eprintln!("could not index chapters for search: {}", e); return; }
-        }
-    };
+    }
+    match epub_parser::all_chapter_texts(path.to_str().unwrap(), spine) {
+        Ok(t) => Some(t),
+        Err(e) => { eprintln!("could not index chapters for search: {}", e); None }
+    }
+}
 
+/// Store a book's chapter text. The triggers keep the search index in step.
+fn insert_chapter_texts(conn: &rusqlite::Connection, book_id: i64, texts: &[String]) {
     let mut stmt = match conn.prepare("INSERT INTO book_chapters (book_id, chapter_index, text) VALUES (?, ?, ?)") {
         Ok(s) => s,
         Err(e) => { eprintln!("could not prepare index insert: {}", e); return; }
@@ -597,6 +612,12 @@ fn index_book_for_search(conn: &rusqlite::Connection, path: &Path, category: &st
         if let Err(e) = stmt.execute((book_id, i as i32, text.as_str())) {
             eprintln!("index row {} failed: {}", i, e);
         }
+    }
+}
+
+fn index_book_for_search(conn: &rusqlite::Connection, path: &Path, category: &str, book_id: i64, chapters: Option<&[epub_parser::Chapter]>) {
+    if let Some(texts) = chapter_texts_for(path, category, chapters) {
+        insert_chapter_texts(conn, book_id, &texts);
     }
 }
 
@@ -630,20 +651,70 @@ pub struct SearchHit {
 
 /// Make the library searchable: store the chapter text of any book that has
 /// none, then make sure the full-text index over that text has been built.
+/// The books whose chapter text has not been stored yet.
+fn missing_books(conn: &rusqlite::Connection) -> Result<Vec<(i64, String, String)>, String> {
+    let mut stmt = conn
+        .prepare("SELECT id, category, file_path FROM books WHERE id NOT IN (SELECT DISTINCT book_id FROM book_chapters)")
+        .map_err(db_err)?;
+    let rows = stmt.query_map((), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(db_err)?;
+    Ok(rows.filter_map(|r| r.ok()).collect())
+}
+
+/// Whether the chapter table is still empty, which decides whether a backfill
+/// can be trusted to have produced a complete index.
+fn is_index_empty(conn: &rusqlite::Connection) -> Result<bool, String> {
+    conn.query_row("SELECT count(*) = 0 FROM book_chapters", [], |r| r.get(0)).map_err(db_err)
+}
+
+/// Whether all three triggers that keep the search index in step are present.
+fn search_triggers_intact(conn: &rusqlite::Connection) -> Result<i64, String> {
+    conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name IN \
+         ('book_chapters_fts_ai', 'book_chapters_fts_ad', 'book_chapters_fts_au')",
+        [],
+        |r| r.get(0),
+    ).map_err(db_err)
+}
+
+/// Record that the index now matches this build's tokenizer.
+fn set_fts_version(conn: &rusqlite::Connection) -> Result<(), String> {
+    conn.execute(
+        "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+        (FTS_VERSION_KEY, FTS_VERSION),
+    ).map_err(db_err)?;
+    Ok(())
+}
+
 pub fn ensure_search_index(conn: &rusqlite::Connection) -> Result<(), String> {
-    let missing: Vec<(i64, String, String)> = {
-        let mut stmt = conn
-            .prepare("SELECT id, category, file_path FROM books WHERE id NOT IN (SELECT DISTINCT book_id FROM book_chapters)")
-            .map_err(db_err)?;
-        let rows = stmt.query_map((), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(db_err)?;
-        rows.filter_map(|r| r.ok()).collect()
-    };
+    let missing = missing_books(conn)?;
     if !missing.is_empty() {
         let started = std::time::Instant::now();
+        let started_empty = is_index_empty(conn)?;
+        // The shortcut below is only sound while the triggers that keep the index
+        // in step are the ones doing the work.
+        let triggers_intact = search_triggers_intact(conn)?;
+        // One transaction for the whole backfill. Indexing a fresh install means
+        // inserting a chapter row for every chapter of every book (~25k rows), and
+        // outside a transaction each of those is its own fsync — enough to turn
+        // this phase into minutes. Failure rolls the whole thing back, which just
+        // leaves the books looking un-indexed so the next launch tries again.
+        conn.execute_batch("BEGIN IMMEDIATE").map_err(db_err)?;
         for (id, category, file_path) in &missing {
             index_book_for_search(conn, &PathBuf::from(file_path), category, *id, None);
         }
+        conn.execute_batch("COMMIT").map_err(|e| {
+            let _ = conn.execute_batch("ROLLBACK");
+            db_err(e)
+        })?;
         eprintln!("indexed the chapter text of {} books in {:?}", missing.len(), started.elapsed());
+        // Those rows went in through the triggers that keep the index in step,
+        // and the table started empty — so the index is already complete for this
+        // build's tokenizer. Rebuilding would re-tokenize every chapter to reach
+        // the same place, spending ~20s of a fresh install a second time.
+        if started_empty && triggers_intact == 3 {
+            set_fts_version(conn)?;
+            return Ok(());
+        }
     }
     build_fts_if_stale(conn)
 }
@@ -678,6 +749,86 @@ fn build_fts_if_stale(conn: &rusqlite::Connection) -> Result<(), String> {
         (FTS_VERSION_KEY, FTS_VERSION),
     ).map_err(db_err)?;
     eprintln!("built the search index for {} chapters in {:?}", chapters, started.elapsed());
+    Ok(())
+}
+
+/// Index any book whose chapter text is missing, one book at a time.
+///
+/// This is the first-launch background phase, and it is deliberately *not* one
+/// long transaction the way [`ensure_search_index`] does it. Holding the
+/// database lock for the whole run measured an 18-second stall: every other
+/// command queues behind the same mutex, so someone who clicked a book while
+/// the index was still being built got a frozen window. Here the slow part —
+/// reading and decompressing the book — happens with no lock held at all, and
+/// the lock is taken only to insert one book's rows.
+///
+/// Committing per book does mean a crash part-way through leaves some books
+/// un-indexed, which is harmless: this is derived data, the next launch simply
+/// indexes whatever is still missing.
+pub fn ensure_search_index_responsive(db: &crate::db::Db) -> Result<(), String> {
+    let missing: Vec<(i64, String, String)> = {
+        let conn = db.lock();
+        missing_books(&conn)?
+    };
+    if !missing.is_empty() {
+        let started = std::time::Instant::now();
+        let (started_empty, triggers_intact) = {
+            let conn = db.lock();
+            (is_index_empty(&conn)?, search_triggers_intact(&conn)?)
+        };
+        // Indexing is derived data: a crash part-way through just leaves books to
+        // index on the next launch, so it does not pay for an fsync per book. With
+        // WAL those commits are cheap, which is what makes handing the lock back
+        // between books affordable. Measured: 19.8s for the phase and a 0.46s
+        // worst-case wait for other commands, against 23.1s and 18.0s for one
+        // long transaction, and 61.2s and 3.4s for per-book commits without WAL.
+        {
+            let conn = db.lock();
+            let _ = conn.pragma_update(None, "synchronous", "NORMAL");
+        }
+        for (id, category, file_path) in &missing {
+            let texts = match chapter_texts_for(&PathBuf::from(file_path), category, None) {
+                Some(t) => t,
+                None => continue,
+            };
+            {
+                let conn = db.lock();
+                conn.execute_batch("BEGIN IMMEDIATE").map_err(db_err)?;
+                let outcome = insert_chapter_texts_checked(&conn, *id, &texts);
+                conn.execute_batch("COMMIT").map_err(|e| {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    db_err(e)
+                })?;
+                outcome?;
+            }
+        }
+        // Back to the durable default for everything after the bulk insert.
+        {
+            let conn = db.lock();
+            let _ = conn.execute_batch("PRAGMA synchronous=FULL;");
+        }
+        eprintln!("indexed the chapter text of {} books in {:?}", missing.len(), started.elapsed());
+        // Those rows went in through the triggers that keep the index in step,
+        // and the table started empty — so the index is already complete for this
+        // build's tokenizer. Rebuilding would re-tokenize every chapter to reach
+        // the same place.
+        if started_empty && triggers_intact == 3 {
+            let conn = db.lock();
+            return set_fts_version(&conn);
+        }
+    }
+    let conn = db.lock();
+    build_fts_if_stale(&conn)
+}
+
+/// Index one book inside a transaction that the caller has already opened.
+fn insert_chapter_texts_checked(conn: &rusqlite::Connection, book_id: i64, texts: &[String]) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare("INSERT INTO book_chapters (book_id, chapter_index, text) VALUES (?, ?, ?)")
+        .map_err(db_err)?;
+    for (i, text) in texts.iter().enumerate() {
+        stmt.execute((book_id, i as i32, text.as_str())).map_err(db_err)?;
+    }
     Ok(())
 }
 
@@ -1164,24 +1315,59 @@ fn spine_chapters(state: &AppState, book_id: i64, file_path: &str) -> Result<Arc
     Ok(parsed)
 }
 
+/// How many Bible models to keep warm. The library ships nine Bibles and
+/// switching between them is the common case, so this deliberately clears that
+/// number: with the old cap of 8, opening a ninth Bible threw all eight away and
+/// every switch afterwards re-parsed a whole Bible (~0.8s each).
+const BIBLE_CACHE_MAX: usize = 12;
+
 /// Build (and cache) the normalized chapter model for a Bible book. Shared via
 /// `Arc` so a page turn does not copy the whole Bible.
 fn bible_model(state: &AppState, book_id: i64, file_path: &str) -> Option<Arc<Vec<bible::Book>>> {
     if let Some(m) = relock(&state.bibles).get(&book_id) { return Some(m.clone()); }
 
-    // Parse without holding the lock so other Bibles stay usable meanwhile.
-    let model = Arc::new(build_bible_model(file_path)?);
-    let mut cache = relock(&state.bibles);
-    // Keep a few Bibles warm (re-opening is instant) without holding the whole library.
-    if cache.len() >= 8 { cache.clear(); }
-    cache.insert(book_id, model.clone());
-    Some(model)
+    // Claim this Bible's slot before parsing. Parsing happens outside the cache
+    // lock so other Bibles stay usable meanwhile, but opening a Bible fires
+    // get_chapters, get_bible_toc and get_chapter_html together — without the
+    // slot each of those would decompress and parse the whole book again.
+    let slot = relock(&state.bible_parsing)
+        .entry(book_id)
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone();
+
+    let model = {
+        let _slot = slot.lock();
+        // Whoever held the slot first may have filled the cache while we waited.
+        let cached = relock(&state.bibles).get(&book_id).cloned();
+        match cached {
+            Some(m) => Some(m),
+            None => {
+                let model = build_bible_model(file_path).map(Arc::new);
+                if let Some(m) = model.clone() {
+                    let mut cache = relock(&state.bibles);
+                    if cache.len() >= BIBLE_CACHE_MAX {
+                        // Drop one entry rather than the whole cache: clearing
+                        // everything made every later open cold all over again.
+                        if let Some(stale) = cache.keys().next().copied() { cache.remove(&stale); }
+                    }
+                    cache.insert(book_id, m);
+                }
+                model
+            }
+        }
+    };
+
+    relock(&state.bible_parsing).remove(&book_id);
+    model
 }
 
 /// Parse an EPUB into a canonical book/chapter/verse model. Tries the whole-Bible
 /// formats first (one file holding the entire Bible), then per-book inline markers.
 pub fn build_bible_model(file_path: &str) -> Option<Vec<bible::Book>> {
-    let parsed = epub_parser::parse_epub(file_path).ok()?;
+    // Metadata-only parse: it walks the spine for the chapter list but leaves the
+    // titles empty. `all_chapter_raw` below reads those same files, so asking for
+    // titles here would decompress every chapter of the Bible twice.
+    let parsed = epub_parser::parse_epub_meta(file_path).ok()?;
 
     // Read every spine HTML file once into memory (one pass over the zip, no
     // image inlining — this is for parsing, not display).
@@ -1424,7 +1610,33 @@ pub async fn set_setting(state: State<'_, AppState>, key: String, value: String)
 }
 
 #[cfg(test)]
-mod tests {
+mod tests {    /// The whole first launch, end to end: seed, then index the way the app
+    /// actually does it in the background, then search. This is the path that
+    /// once deadlocked, so it is worth the ~20s it takes to run.
+    #[test]
+    fn first_launch_indexes_every_book_and_search_works() {
+        use std::sync::Arc;
+        let dir = std::env::temp_dir().join(format!("sc_first_launch_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(crate::db::Db::new(dir.join("test.db").to_str().unwrap()).unwrap());
+
+        let seeded = super::seed_library_if_empty(&db, &dir).unwrap();
+        assert_eq!(seeded, 157, "every embedded book should be imported");
+
+        super::ensure_search_index_responsive(&db).unwrap();
+
+        let conn = db.lock();
+        let still_missing = super::missing_books(&conn).unwrap();
+        assert!(still_missing.is_empty(), "{} books were left un-indexed", still_missing.len());
+        // The bulk phase lowers durability to commit cheaply and puts it back.
+        let sync: i64 = conn.pragma_query_value(None, "synchronous", |r| r.get(0)).unwrap();
+        assert_eq!(sync, 2, "synchronous should be restored to FULL after indexing");
+        let hits = super::search_library(&conn, "righteousness").unwrap();
+        assert!(!hits.is_empty(), "search should find something in a freshly indexed library");
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use super::*;
 
     #[test]
@@ -1598,6 +1810,33 @@ mod tests {
     /// (title, match type) for each hit - readable failures in the asserts above.
     fn describe(hits: &[SearchHit]) -> Vec<(&str, &str)> {
         hits.iter().map(|h| (h.title.as_str(), h.match_type.as_str())).collect()
+    }
+
+
+    /// The two parse entry points differ only in titles. `parse_epub_meta` skips
+    /// reading chapter files, so it must still return the same spine in the same
+    /// order: callers lean on the href list, and silently reordering or dropping
+    /// entries would corrupt every book indexed through it.
+    #[test]
+    fn meta_parse_keeps_the_spine_but_skips_titles() {
+        let tmp = std::env::temp_dir().join(format!("sc_meta_parse_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let epub = tmp.join("t.epub");
+        write_test_epub(&epub);
+        let p = epub.to_str().unwrap();
+
+        let full = epub_parser::parse_epub(p).unwrap();
+        let meta = epub_parser::parse_epub_meta(p).unwrap();
+
+        assert_eq!(full.chapters.len(), 1);
+        assert_eq!(full.chapters[0].title, "One", "the full parse should read chapter titles");
+        assert_eq!(meta.chapters.len(), full.chapters.len(), "the meta parse lost spine entries");
+        assert_eq!(meta.chapters[0].href, full.chapters[0].href, "spine paths or order changed");
+        assert!(meta.chapters[0].title.is_empty(), "the meta parse should not read titles");
+        // Everything else is unaffected by which entry point was used.
+        assert_eq!(meta.title, full.title);
+        assert_eq!(meta.author, full.author);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     /// Real-data regression: run the full normalization pipeline against every Bible

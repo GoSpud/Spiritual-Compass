@@ -264,17 +264,49 @@ fn validate_books(mut books: Vec<Book>) -> Vec<Book> {
 }
 
 fn strip_tags(s: &str) -> String {
-    let re = Regex::new(r"<[^>]+>").unwrap();
+    // Compiled once. This runs once per paragraph, and a whole Bible is tens of
+    // thousands of paragraphs (24,529 for the KJV) — recompiling the pattern each
+    // time cost more than the matching itself.
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"<[^>]+>").unwrap());
     re.replace_all(s, "").to_string()
 }
 
 /// Decode the entities we care about (the source is HTML-escaped XML).
 fn unescape(s: &str) -> String {
-    s.replace("&lt;", "<")
-     .replace("&gt;", ">")
-     .replace("&quot;", "\"")
-     .replace("&#39;", "'")
-     .replace("&amp;", "&")
+    // Decoded in one pass. The obvious way — five chained `String::replace`
+    // calls — walks the paragraph and allocates a full copy of it five times
+    // over, and a Bible is tens of thousands of paragraphs (the KJV alone has
+    // 24,529). `&amp;` is matched last here exactly as it was before, so
+    // `&amp;lt;` still decodes to `&lt;` rather than to a bare `<`.
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find('&') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i..];
+        let (decoded, len) = if after.starts_with("&lt;") {
+            ("<", 4)
+        } else if after.starts_with("&gt;") {
+            (">", 4)
+        } else if after.starts_with("&quot;") {
+            ("\"", 6)
+        } else if after.starts_with("&#39;") {
+            ("'", 5)
+        } else if after.starts_with("&amp;") {
+            ("&", 5)
+        } else {
+            // Not an entity this function knows: keep the ampersand and move on
+            // past it, matching the chained-replace behaviour.
+            ("&", 1)
+        };
+        out.push_str(decoded);
+        rest = &after[len..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Minimal HTML escaping for verse text we re-emit (guards against stray markup).
@@ -283,7 +315,36 @@ fn escape_html(s: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+mod tests {    #[test]
+    fn unescape_decodes_the_expected_entities() {
+        // The obvious implementation — five chained `String::replace` calls — is
+        // what this replaced, so these pin the behaviour it had.
+        for (input, expected) in [
+            ("", ""),
+            ("plain text", "plain text"),
+            ("a &lt; b", "a < b"),
+            ("a &gt; b", "a > b"),
+            ("&quot;q&quot;", "\"q\""),
+            ("&#39;x&#39;", "'x'"),
+            ("&amp;", "&"),
+            // `&amp;` must be handled last, or this would collapse to a bare `<`.
+            ("&amp;lt;", "&lt;"),
+            // An ampersand that starts nothing decodes to itself, leaving the
+            // entity that follows it to be decoded normally.
+            ("&&lt;", "&<"),
+            // Unknown or malformed entities are left alone.
+            ("100% & done", "100% & done"),
+            ("&notanentity", "&notanentity"),
+            ("&AMP;", "&AMP;"),
+            ("&lt", "&lt"),
+            ("&", "&"),
+        ] {
+            assert_eq!(super::unescape(input), expected, "input {:?}", input);
+        }
+        // Multiple entities in one string, and a stray ampersand between them.
+        assert_eq!(super::unescape("a & b &lt; c"), "a & b < c");
+        assert_eq!(super::unescape("&lt;a&gt; &amp; &quot;b&quot;"), "<a> & \"b\"");
+    }
     use super::*;
 
     #[test]

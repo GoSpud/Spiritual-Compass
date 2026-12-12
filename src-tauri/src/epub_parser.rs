@@ -35,6 +35,21 @@ struct ManifestItem {
 
 /// Parse an .epub file fully (metadata + cover + chapter list).
 pub fn parse_epub(path: &str) -> Result<ParsedEpub, String> {
+    parse_epub_inner(path, true)
+}
+
+/// [`parse_epub`] without the chapter *titles*. The spine is still walked and
+/// `chapters` still lists every chapter in order, but each `title` is empty.
+/// Naming a book needs only its OPF metadata and cover; deriving titles reads
+/// and decompresses *every* chapter file in the archive. Seeding the built-in
+/// library without indexing never looks at the titles, and callers that only
+/// need the chapter list (the Bible parser reads the files itself) get it for
+/// the price of the manifest.
+pub fn parse_epub_meta(path: &str) -> Result<ParsedEpub, String> {
+    parse_epub_inner(path, false)
+}
+
+fn parse_epub_inner(path: &str, want_chapters: bool) -> Result<ParsedEpub, String> {
     let mut zip = open_zip(path)?;
     let opf_path = find_opf_path(&mut zip)?;
     let opf_bytes = read_entry(&mut zip, &opf_path)
@@ -60,14 +75,24 @@ pub fn parse_epub(path: &str) -> Result<ParsedEpub, String> {
 
     // Chapters in spine order (HTML-ish items only). Spine hrefs are relative to the
     // OPF's directory, so resolve them to real archive paths.
-    let opf_dir = dir_of(&opf_path);
+    //
+    // The list itself comes out of the manifest and spine already in memory, so
+    // walking it costs nothing. Only the titles require opening the chapter
+    // files, which for a whole Bible means decompressing every one of them —
+    // callers that read those files themselves should pass `want_chapters:
+    // false` rather than pay for titles they are about to discard.
     let mut chapters = Vec::new();
+    let opf_dir = dir_of(&opf_path);
     for id in &spine_ids {
         if let Some(item) = items.iter().find(|i| i.id == *id) {
             if is_html_media(&item.media_type) || item.href.ends_with(".xhtml") || item.href.ends_with(".html") {
                 let full_href = resolve_href(&opf_dir, &item.href);
                 chapters.push(Chapter {
-                    title: chapter_title_from_zip(&mut zip, &full_href).unwrap_or_else(|| "Untitled".into()),
+                    title: if want_chapters {
+                        chapter_title_from_zip(&mut zip, &full_href).unwrap_or_else(|| "Untitled".into())
+                    } else {
+                        String::new()
+                    },
                     href: full_href,
                 });
             }
@@ -317,12 +342,48 @@ fn parse_opf(xml: &[u8]) -> Result<OpfMeta, String> {
 }
 
 /// Extract a single attribute value from an XML tag's attribute string.
+///
+/// Scanned by hand rather than matched with a regex: this runs several times per
+/// manifest and spine entry of every book in the library, and building the
+/// pattern with `format!` meant compiling a fresh regex each time — enough to
+/// dominate the whole metadata parse (~6s of a ~7s library seed). A name only
+/// counts when it starts at the beginning of the attribute list or after
+/// whitespace and is not merely the prefix of a longer name, so `id` does not
+/// match `idref`.
 fn attr(attrs: &str, name: &str) -> String {
-    let re = Regex::new(&format!(r#"(?:^|\s){name}\s*=\s*(?:\"([^\"]*)\"|'([^']*)')"#)).unwrap();
-    match re.captures(attrs) {
-        Some(c) => c.get(1).or_else(|| c.get(2)).map(|m| m.as_str().to_string()).unwrap_or_default(),
-        None => String::new(),
+    let a = attrs.as_bytes();
+    let n = name.as_bytes();
+    let mut i = 0;
+    while i < a.len() {
+        // The attribute must start at the beginning or after whitespace.
+        if i > 0 && !a[i - 1].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if !a[i..].starts_with(n) {
+            i += 1;
+            continue;
+        }
+        let mut j = i + n.len();
+        // Reject a longer attribute name that merely starts with ours.
+        let ends_name = j >= a.len() || !(a[j].is_ascii_alphanumeric() || matches!(a[j], b'-' | b'_' | b'.' | b':'));
+        if ends_name {
+            while j < a.len() && a[j].is_ascii_whitespace() { j += 1; }
+            if j < a.len() && a[j] == b'=' {
+                j += 1;
+                while j < a.len() && a[j].is_ascii_whitespace() { j += 1; }
+                if j < a.len() && (a[j] == b'"' || a[j] == b'\'') {
+                    let quote = a[j];
+                    let start = j + 1;
+                    j = start;
+                    while j < a.len() && a[j] != quote { j += 1; }
+                    return String::from_utf8_lossy(&a[start..j.min(a.len())]).into_owned();
+                }
+            }
+        }
+        i += 1;
     }
+    String::new()
 }
 
 fn strip_tags(s: &str) -> String {
@@ -407,8 +468,28 @@ fn chapter_title_from_zip(zip: &mut ZipArchive<std::fs::File>, href: &str) -> Op
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod tests {    use super::*;
+
+    #[test]
+    fn attr_reads_values_the_way_the_old_regex_did() {
+        // Plain and quoted, both quote styles.
+        assert_eq!(attr(r#"id="ch1""#, "id"), "ch1");
+        assert_eq!(attr(r#"id='ch1'"#, "id"), "ch1");
+        // Whitespace around the equals sign.
+        assert_eq!(attr(r#"id   =   "ch1""#, "id"), "ch1");
+        // A name at the very start of the attribute list.
+        assert_eq!(attr(r#"media-type="text/html" href="a.xhtml""#, "media-type"), "text/html");
+        // Not merely the prefix of a longer name.
+        assert_eq!(attr(r#"idref="nav""#, "id"), "");
+        assert_eq!(attr(r#"id="x" idref="nav""#, "id"), "x");
+        // Absent, or present but unquoted (the regex never accepted that either).
+        assert_eq!(attr(r#"id="x""#, "href"), "");
+        assert_eq!(attr(r#"id=x"#, "id"), "");
+        // Empty value.
+        assert_eq!(attr(r#"href="""#, "href"), "");
+        // A value containing the name being searched for.
+        assert_eq!(attr(r#"title="my id here" href="b""#, "href"), "b");
+    }
 
     /// Regression test against a real EPUB in the app data dir. We don't assert an exact
     /// title/author because book_0.epub is whatever the user imported — we only assert

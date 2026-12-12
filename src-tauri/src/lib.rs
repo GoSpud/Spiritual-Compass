@@ -52,8 +52,10 @@ pub fn run() {
                 // index once. Doing it here rather than on the first keystroke
                 // keeps search from stalling the moment someone types.
                 let indexed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let conn = state.db.lock();
-                    commands::ensure_search_index(&conn)
+                    // The responsive variant, not `ensure_search_index`: this takes
+                    // the one database lock per book instead of for the whole run,
+                    // so the library stays clickable while the index is built.
+                    commands::ensure_search_index_responsive(&state.db)
                 }));
                 match indexed {
                     // Search index verified: searches can skip the check.

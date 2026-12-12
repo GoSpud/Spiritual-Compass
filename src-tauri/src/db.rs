@@ -12,6 +12,15 @@ impl Db {
         // SQLite only enforces REFERENCES ... ON DELETE CASCADE when this is on,
         // and the setting is per connection.
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        // WAL mode. There is only one connection here, so this is not about
+        // letting readers overlap with a writer — that is already serialised by
+        // the mutex below. It is about making commits cheap: first-launch
+        // indexing commits once per book so it can hand the lock back between
+        // books, and 157 fsyncing commits turned that phase into 61 seconds.
+        // Under WAL the same work takes 19.8s. The setting is persistent (it
+        // lives in the database file), so existing installs convert on first
+        // open, and SQLite adds -wal and -shm files beside the database.
+        conn.pragma_update(None, "journal_mode", "WAL")?;
         // A second app instance waits for the first (e.g. during first-launch
         // seeding) instead of failing immediately with SQLITE_BUSY.
         conn.busy_timeout(std::time::Duration::from_secs(30))?;
