@@ -31,18 +31,21 @@ export function BiblePicker({ book, onPick, onBack }: {
 
   return (
     <div className="h-full overflow-y-auto" style={{ background: "var(--bg)" }}>
+      {/* Three equal columns: back button left, title dead centre, empty spacer
+          right. A plain flex row leaves the title sitting next to the button
+          instead of centred in the bar. */}
       <header
-        className="sticky top-0 z-10 flex items-center gap-3 px-6 py-4"
-        style={{ background: "var(--bg-elevated)", borderBottom: "1px solid var(--border)" }}
+        className="sticky top-0 z-10 grid items-center gap-2 px-4 py-4"
+        style={{ background: "var(--bg-elevated)", borderBottom: "1px solid var(--border)", gridTemplateColumns: "1fr auto 1fr" }}
       >
         <button
           onClick={() => (open ? setOpen(null) : onBack())}
-          className="text-sm shrink-0 px-2 py-1 rounded transition-opacity hover:opacity-70"
+          className="justify-self-start text-sm px-2 py-1 rounded transition-opacity hover:opacity-70"
           style={{ color: "var(--text-muted)" }}
         >
           ← {open ? "All books" : "Library"}
         </button>
-        <div className="min-w-0">
+        <div className="min-w-0 text-center">
           <h1 className="text-base font-semibold truncate" style={{ color: "var(--text)" }}>
             {book.title}
           </h1>
@@ -50,6 +53,7 @@ export function BiblePicker({ book, onPick, onBack }: {
             {open ? `${open.name} — choose a chapter` : "Choose a book to start reading"}
           </p>
         </div>
+        <span aria-hidden="true" />
       </header>
 
       <div className="px-6 py-5">
