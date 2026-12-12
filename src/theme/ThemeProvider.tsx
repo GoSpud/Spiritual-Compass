@@ -8,13 +8,18 @@ export type TextColorName =
   | "auto" | "white" | "black" | "yellow" | "green" | "blue" | "gray"
   | "sepia" | "brown" | "maroon" | "red" | "orange" | "olive" | "teal" | "navy" | "purple";
 
-// The original six keep their exact values: a stored setting is just this name,
-// and someone who picked yellow should still get the yellow they picked.
+// These are fixed hexes laid over whichever theme is active, so every colour
+// favours one theme or the other. Pure yellow and green were not merely harsh
+// on the light background, they measured 1.02:1 and 1.26:1 — invisible — so
+// they are darkened until they clear the 4.5:1 body-text threshold. The cost is
+// that they are now weaker on dark than the pure hues were, and the same goes
+// for the darks like navy and maroon on light. There is no single value that
+// reads on both; "auto" remains the right choice when switching themes.
 export const TEXT_COLOR_HEX: Record<Exclude<TextColorName, "auto">, string> = {
   white: "#ffffff",
   black: "#000000",
-  yellow: "#ffff00",
-  green: "#00ff00",
+  yellow: "#8a6d00",
+  green: "#1a7f37",
   blue: "#0000ff",
   gray: "#808080",
   // New ones, chosen to stay legible on the light themes rather than pure hues.
@@ -24,7 +29,8 @@ export const TEXT_COLOR_HEX: Record<Exclude<TextColorName, "auto">, string> = {
   red: "#cc0000",
   orange: "#d2691e",
   olive: "#556b2f",
-  teal: "#008080",
+  // Measured 4.38:1 on light and 3.96:1 on dark — below threshold on both.
+  teal: "#0b6e6e",
   navy: "#000080",
   purple: "#663399",
 };
