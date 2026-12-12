@@ -5,7 +5,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { HL_COLORS, type BibleTocBook, type BookWithProgress, type Highlight, type ReadingProgress, type TocVerse } from "../../types";
 import { useTheme } from "../../theme/ThemeProvider";
-import { TEXT_COLOR_ORDER } from "../../theme/ThemeProvider";
+import { TEXT_COLOR_ORDER, TEXT_COLOR_HEX } from "../../theme/ThemeProvider";
 import type { ThemeName } from "../../theme/ThemeProvider";
 import { BookmarkDrawer } from "./BookmarkDrawer";
 import { NotesDrawer } from "./NotesDrawer";
@@ -43,10 +43,8 @@ export function ReaderView({ book, initialChapter, onBack }: {
   // quietly recording that as your place.
   const [awaitingPick, setAwaitingPick] = useState(false);
 
-  const cycleTextColor = () => {
-    const idx = TEXT_COLOR_ORDER.indexOf(textColor);
-    setTextColor(TEXT_COLOR_ORDER[(idx + 1) % TEXT_COLOR_ORDER.length]);
-  };
+  // The colour menu opens upward from the bottom toolbar.
+  const [colorOpen, setColorOpen] = useState(false);
 
   // Reader settings (persisted via settings table).
   const [fontSize, setFontSize] = useState(18);
@@ -798,7 +796,60 @@ export function ReaderView({ book, initialChapter, onBack }: {
           <ToolButton label="Decrease font size" disabled={fontSize <= FONT_SIZES[0]} onClick={() => setFontSize((s) => Math.max(FONT_SIZES[0], s - 2))}>A−</ToolButton>
           <ToolButton label="Increase font size" disabled={fontSize >= FONT_SIZES[FONT_SIZES.length - 1]} onClick={() => setFontSize((s) => Math.min(FONT_SIZES[FONT_SIZES.length - 1], s + 2))}>A+</ToolButton>
           <ToolButton label="Cycle line spacing" onClick={() => setLineHeight(LINE_HEIGHTS[(LINE_HEIGHTS.indexOf(lineHeight) + 1) % LINE_HEIGHTS.length])}>¶</ToolButton>
-          <ToolButton label={`Text color: ${textColor}`} onClick={cycleTextColor}>A▾</ToolButton>
+          {/* A menu, not a cycle: with sixteen colours, stepping through them
+              one press at a time was worse than the seven it replaced. The
+              button already showed a ▾, which promised a menu anyway. */}
+          <div className="relative">
+            <ToolButton
+              label={`Text colour: ${textColor}`}
+              onClick={() => setColorOpen((v) => !v)}
+            >
+              A▾
+            </ToolButton>
+            {colorOpen && (
+              <>
+                {/* Tap anywhere outside to dismiss — on a touch screen there is
+                    no hover state to rely on. */}
+                <div className="fixed inset-0 z-40" onClick={() => setColorOpen(false)} />
+                <div
+                  className="absolute bottom-full right-0 z-50 mb-2 w-64 rounded-xl border p-2 shadow-lg themed-surface"
+                  style={{ borderColor: "var(--border)", background: "var(--bg-elevated)" }}
+                >
+                  <p className="px-1 pb-1.5 text-xs" style={{ color: "var(--text-muted)" }}>
+                    Text colour
+                  </p>
+                  <div className="grid grid-cols-4 gap-1.5">
+                    {TEXT_COLOR_ORDER.map((c) => {
+                      const hex = c === "auto" ? "var(--text)" : TEXT_COLOR_HEX[c];
+                      const on = c === textColor;
+                      return (
+                        <button
+                          key={c}
+                          onClick={() => { setTextColor(c); setColorOpen(false); }}
+                          className="rounded-lg px-1 py-1.5 text-center transition-opacity hover:opacity-80"
+                          style={{
+                            background: "var(--bg)",
+                            border: on ? "2px solid var(--accent)" : "2px solid transparent",
+                          }}
+                          title={c}
+                        >
+                          {/* A filled swatch rather than a coloured letter: white
+                              or auto text on a light panel would be invisible. */}
+                          <span
+                            className="block h-5 w-full rounded"
+                            style={{ background: hex, border: "1px solid var(--border)" }}
+                          />
+                          <span className="mt-1 block truncate text-[10px]" style={{ color: on ? "var(--accent)" : "var(--text-muted)" }}>
+                            {c}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </>
+            )}
+          </div>
         </div>
 
         <button

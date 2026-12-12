@@ -4,18 +4,35 @@ import { invoke } from "@tauri-apps/api/core";
 import { invokeSerial } from "../ipc";
 
 export type ThemeName = "light" | "dark" | "reading";
-export type TextColorName = "auto" | "white" | "black" | "yellow" | "green" | "blue" | "gray";
+export type TextColorName =
+  | "auto" | "white" | "black" | "yellow" | "green" | "blue" | "gray"
+  | "sepia" | "brown" | "maroon" | "red" | "orange" | "olive" | "teal" | "navy" | "purple";
 
-const TEXT_COLOR_HEX: Record<Exclude<TextColorName, "auto">, string> = {
+// The original six keep their exact values: a stored setting is just this name,
+// and someone who picked yellow should still get the yellow they picked.
+export const TEXT_COLOR_HEX: Record<Exclude<TextColorName, "auto">, string> = {
   white: "#ffffff",
   black: "#000000",
   yellow: "#ffff00",
   green: "#00ff00",
   blue: "#0000ff",
   gray: "#808080",
+  // New ones, chosen to stay legible on the light themes rather than pure hues.
+  sepia: "#704214",
+  brown: "#8b4513",
+  maroon: "#800000",
+  red: "#cc0000",
+  orange: "#d2691e",
+  olive: "#556b2f",
+  teal: "#008080",
+  navy: "#000080",
+  purple: "#663399",
 };
 
-export const TEXT_COLOR_ORDER: TextColorName[] = ["auto", "black", "white", "yellow", "green", "blue", "gray"];
+export const TEXT_COLOR_ORDER: TextColorName[] = [
+  "auto", "black", "white", "gray", "sepia", "brown", "maroon", "red",
+  "orange", "yellow", "green", "olive", "teal", "blue", "navy", "purple",
+];
 
 interface ThemeContextValue {
   theme: ThemeName;
